@@ -250,7 +250,7 @@ fn pinched_band(shell: &Ring, hole: &Ring) -> Result<Option<Ring>> {
         for copy in world_copies(x1.min(x2), x1.max(x2), shell.min, shell.max) {
             let offset = copy * WORLD_WIDTH;
             let line = geo::Line::new(coord(x1 + offset, y1), coord(x2 + offset, y2));
-            for candidate in edges.locate_in_envelope_intersecting(&edge_envelope(line)) {
+            for candidate in edges.locate_in_envelope_intersecting(edge_envelope(line)) {
                 let (outer, edge) = candidate.data;
                 let Some(hit) = line_intersection(edge, line) else {
                     continue;
