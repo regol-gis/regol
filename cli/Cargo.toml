@@ -17,7 +17,7 @@ name = "regol"
 path = "src/main.rs"
 
 [dependencies]
-geo = { version = "0.31", default-features = false }
+geo = { version = "0.33", default-features = false }
 miniz_oxide = { version = "0.9.1", features = ["simd"] }
 rayon = "1"
 regol = { version = "0.4.0", path = "..", default-features = false, features = ["mmap", "build", "parallel", "http"] }
