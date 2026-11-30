@@ -997,7 +997,7 @@ dependencies = [
  "rayon",
  "regex",
  "regol",
- "rstar 0.12.2",
+ "rstar 0.14.0",
  "serde",
  "serde_json",
 ]

@@ -14,7 +14,7 @@ description = "Compile and evaluate a bounded subset of Overpass QL on GeoDesk G
 [dependencies]
 regol = { version = "0.4.0", path = "..", default-features = false }
 regex = "1"
-rstar = "0.12"
+rstar = "0.14"
 geo = { version = "0.33", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
