@@ -118,7 +118,7 @@ impl DistanceIndex {
             b.lower().map(|v| v - self.padding),
             b.upper().map(|v| v + self.padding),
         );
-        self.references.locate_in_envelope_intersecting(&search)
+        self.references.locate_in_envelope_intersecting(search)
     }
 
     pub(super) fn matches(&self, candidate: &Geometry) -> regol::Result<bool> {

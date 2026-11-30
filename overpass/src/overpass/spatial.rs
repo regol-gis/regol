@@ -721,7 +721,7 @@ impl Areas {
         let bounds = feature.bounds()?;
         let candidates = self
             .index
-            .locate_in_envelope_intersecting(&area_envelope(bounds));
+            .locate_in_envelope_intersecting(area_envelope(bounds));
         if !crosses_dateline(bounds.min, bounds.max) && candidates.into_iter().next().is_none() {
             return Ok(false);
         }
@@ -759,7 +759,7 @@ impl Areas {
             for window in longitude_windows(min, max, bounds.min.y, bounds.max.y) {
                 for item in self
                     .index
-                    .locate_in_envelope_intersecting(&area_envelope(window))
+                    .locate_in_envelope_intersecting(area_envelope(window))
                 {
                     check().map_err(std::io::Error::other)?;
                     if self.areas[item.data.0].matches(

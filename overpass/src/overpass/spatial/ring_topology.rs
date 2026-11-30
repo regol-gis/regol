@@ -35,7 +35,7 @@ pub(super) fn touches_only_at(
     let edges = edge_index(ring.lines());
     translated.lines().all(|edge| {
         edges
-            .locate_in_envelope_intersecting(&edge_envelope(edge))
+            .locate_in_envelope_intersecting(edge_envelope(edge))
             .all(|other| match line_intersection(edge, other.data.1) {
                 None => true,
                 Some(LineIntersection::SinglePoint { intersection, .. }) => intersection == contact,
@@ -64,7 +64,7 @@ pub(super) fn validate_rings(
                 let (i, edge) = item.data;
                 let envelope = edge_envelope(edge);
                 edges
-                    .locate_in_envelope_intersecting(&envelope)
+                    .locate_in_envelope_intersecting(envelope)
                     .any(|other| {
                         let (j, other) = other.data;
                         if i >= j {

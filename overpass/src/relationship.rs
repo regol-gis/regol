@@ -152,7 +152,7 @@ impl Matcher {
             Self::Any { filters, disjoint } => {
                 let (min, max) = corners(feature.bounds()?);
                 for reference in
-                    filters.locate_in_envelope_intersecting(&AABB::from_corners(min, max))
+                    filters.locate_in_envelope_intersecting(AABB::from_corners(min, max))
                 {
                     if reference
                         .data

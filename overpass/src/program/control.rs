@@ -491,8 +491,7 @@ impl<'p, S, C: Fn() -> Result<(), String>> Evaluation<'_, 'p, '_, S, C> {
             for &i in &source.members {
                 self.work.step()?;
                 let position = self.nodes[i].position;
-                for entry in
-                    index.locate_in_envelope_intersecting(&radius.envelope(position.vector))
+                for entry in index.locate_in_envelope_intersecting(radius.envelope(position.vector))
                 {
                     self.work.step()?;
                     if radius.includes(position, self.nodes[entry.data].position) {
@@ -507,8 +506,7 @@ impl<'p, S, C: Fn() -> Result<(), String>> Evaluation<'_, 'p, '_, S, C> {
             for &i in &reference.members {
                 self.work.step()?;
                 let position = self.nodes[i].position;
-                for entry in
-                    index.locate_in_envelope_intersecting(&radius.envelope(position.vector))
+                for entry in index.locate_in_envelope_intersecting(radius.envelope(position.vector))
                 {
                     self.work.step()?;
                     let j = entry.data;

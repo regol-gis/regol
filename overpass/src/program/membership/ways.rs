@@ -117,7 +117,7 @@ fn contains_input<S: Source>(
         let bounds = way.bounds()?;
         let envelope = AABB::from_corners(xy(bounds.min), xy(bounds.max));
         if points
-            .locate_in_envelope_intersecting(&envelope)
+            .locate_in_envelope_intersecting(envelope)
             .next()
             .is_some()
         {

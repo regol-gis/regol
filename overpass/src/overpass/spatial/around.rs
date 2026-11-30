@@ -195,8 +195,7 @@ impl Around {
                     }
                     Reference::Projected(index) => {
                         let mut candidate = None;
-                        for item in
-                            index.locate_in_envelope_intersecting(&envelope(start, end, 0.0))
+                        for item in index.locate_in_envelope_intersecting(envelope(start, end, 0.0))
                         {
                             check_periodically()?;
                             if candidate
@@ -210,8 +209,7 @@ impl Around {
                     }
                     Reference::Geographic(index) => {
                         let mut candidate = None;
-                        for item in
-                            index.locate_in_envelope_intersecting(&envelope(start, end, 0.0))
+                        for item in index.locate_in_envelope_intersecting(envelope(start, end, 0.0))
                         {
                             check_periodically()?;
                             let distance = candidate
