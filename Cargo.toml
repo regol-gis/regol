@@ -12,7 +12,7 @@ license = "Apache-2.0"
 keywords = ["openstreetmap", "geodesk", "gol", "gis", "geospatial"]
 
 [workspace.dependencies]
-geo = { version = "0.33", default-features = false }
+geo = { version = "0.34", default-features = false }
 rayon = "1.12"
 regex = "1"
 regol = { version = "0.4.1", path = ".", default-features = false }
