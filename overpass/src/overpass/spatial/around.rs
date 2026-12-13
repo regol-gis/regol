@@ -207,10 +207,10 @@ impl Around {
     ) -> regol::Result<bool> {
         let bearing_origin = if self.bearing.is_some() {
             let b = feature.bounds()?;
-            Some(Point {
+            Some(vector(Point {
                 x: b.min.x.midpoint(b.max.x),
                 y: b.min.y.midpoint(b.max.y),
-            })
+            }))
         } else {
             None
         };
@@ -223,12 +223,12 @@ impl Around {
                 let mut observe = |dist_m: f64, ref_vec: Option<[f64; 3]>| -> ControlFlow<bool> {
                     if let (Some([lo, hi]), Some(origin), Some(rv)) =
                         (self.bearing, bearing_origin, ref_vec)
-                        && !vector_bearing_in_range(vector(origin), rv, lo, hi)
+                        && !vector_bearing_in_range(origin, rv, lo, hi)
                     {
                         return ControlFlow::Continue(());
                     }
                     if let Some(min_m) = self.min_meters {
-                        if dist_m < min_m {
+                        if dist_m <= min_m {
                             return ControlFlow::Break(false);
                         }
                         if dist_m <= self.meters {
@@ -695,14 +695,8 @@ fn vector_bearing_in_range(from: [f64; 3], to: [f64; 3], lo: f64, hi: f64) -> bo
     if x == 0.0 && y == 0.0 {
         return false;
     }
-    let az = y.atan2(x).to_degrees().rem_euclid(360.0);
-    let lo = lo.rem_euclid(360.0);
-    let hi = hi.rem_euclid(360.0);
-    if lo <= hi {
-        az >= lo && az <= hi
-    } else {
-        az >= lo || az <= hi
-    }
+    let az = y.atan2(x).to_degrees();
+    crate::relationship::directional::bearing_in_range(az, lo, hi)
 }
 
 #[cfg(test)]

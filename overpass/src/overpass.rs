@@ -366,6 +366,13 @@ impl Selection {
         Ok(filters)
     }
 
+    pub(crate) fn geometry_conditions(&self) -> impl Iterator<Item = Condition> + '_ {
+        self.conditions
+            .iter()
+            .filter(|condition| condition.uses_geometry())
+            .cloned()
+    }
+
     pub fn matches<S: Source>(&self, f: Feature<'_, S>, bounds: &[Bounds]) -> regol::Result<bool> {
         if !self.kind.includes(f.kind()) {
             return Ok(false);
@@ -392,6 +399,9 @@ impl Selection {
         }
         let mut geometry = None;
         for condition in &self.conditions {
+            if condition.uses_geometry() {
+                continue;
+            }
             if !condition.matches(f, &mut geometry)? {
                 return Ok(false);
             }

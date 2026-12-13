@@ -157,6 +157,14 @@ fn intersect_bounds(a: Bounds, b: Bounds) -> Option<Bounds> {
     })
 }
 
+fn bounds_area(boxes: &[Bounds]) -> u128 {
+    boxes.iter().fold(0u128, |acc, b| {
+        let width = u128::from(b.min.x.abs_diff(b.max.x)) + 1;
+        let height = u128::from(b.min.y.abs_diff(b.max.y)) + 1;
+        acc.saturating_add(width.saturating_mul(height))
+    })
+}
+
 fn feature_ids<S: Source>(
     features: &[Feature<'_, S>],
     check: &impl Fn() -> Result<(), String>,
@@ -284,10 +292,17 @@ impl Plan {
                         min_meters,
                         bearing,
                         min_count,
-                    } => Ok(ParsedFilter::Spatial(
-                        predicate(name, *meters, *min_meters, *bearing, *min_count)?,
-                        reference.as_str(),
-                    )),
+                    } => {
+                        let spec = predicate(name, *meters, *min_meters, *bearing, *min_count)?;
+                        if matches!(spec.op, SpatialOp::WithinBounds { .. })
+                            && reference == "geometry"
+                        {
+                            return Err(
+                                "within_bounds requires a named set of OSM features.".into()
+                            );
+                        }
+                        Ok(ParsedFilter::Spatial(spec, reference.as_str()))
+                    }
                     Filter::Condition { condition } => {
                         let compiled = crate::compiler::compile_condition(condition)
                             .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
@@ -512,18 +527,19 @@ impl Plan {
                             .iter()
                             .any(|matcher| matches!(matcher, SpatialMatcher::Area(_)));
                     if exact_boxes.is_empty() && !spatial.is_empty() {
-                        // Pick the tightest spatial reference (fewest scan windows) to drive the GOL scan.
-                        let mut best_boxes: Option<(usize, Vec<Bounds>)> = None;
+                        // Pick the tightest spatial reference (smallest total projected area,
+                        // breaking ties by window count) to drive the GOL scan.
+                        let mut best_boxes: Option<(usize, u128, Vec<Bounds>)> = None;
                         for (idx, reference) in spatial.iter().enumerate() {
                             let boxes = reference.windows(check)?;
-                            if best_boxes
-                                .as_ref()
-                                .is_none_or(|(_, prev)| boxes.len() < prev.len())
-                            {
-                                best_boxes = Some((idx, boxes));
+                            let area = bounds_area(&boxes);
+                            if best_boxes.as_ref().is_none_or(|(_, prev_area, prev)| {
+                                (area, boxes.len()) < (*prev_area, prev.len())
+                            }) {
+                                best_boxes = Some((idx, area, boxes));
                             }
                         }
-                        if let Some((best_idx, boxes)) = best_boxes {
+                        if let Some((best_idx, _, boxes)) = best_boxes {
                             if best_idx != 0 {
                                 spatial.swap(0, best_idx);
                             }
@@ -545,6 +561,7 @@ impl Plan {
                 if empty {
                     filters.push(Matcher::Never);
                 } else {
+                    filters.extend(selection.geometry_conditions().map(Matcher::Condition));
                     filters.extend(spatial.into_iter().map(Matcher::Overpass));
                 }
             }
@@ -600,10 +617,13 @@ impl Plan {
                         .map_err(|e| format!("${reference}: {e}"))?
                     {
                         Some(b) => {
-                            catchment_clip = Some(match catchment_clip {
-                                None => b,
-                                Some(prev) => intersect_bounds(prev, b).unwrap_or(b),
-                            });
+                            match catchment_clip {
+                                None => catchment_clip = Some(b),
+                                Some(prev) => match intersect_bounds(prev, b) {
+                                    Some(inter) => catchment_clip = Some(inter),
+                                    None => filters.push(Matcher::Never),
+                                },
+                            }
                             filters.push(Matcher::Bounds(b));
                         }
                         None => filters.push(Matcher::Never),
@@ -893,5 +913,15 @@ mod tests {
         let error = remember_counted_id(&mut ids, (false, way), 2).unwrap_err();
         assert!(error.contains("smaller bounding box"));
         assert_eq!(ids, HashSet::from([(false, relation), (true, relation)]));
+    }
+
+    #[test]
+    fn bounds_area_prefers_small_multi_window_over_world_window() {
+        let small = vec![
+            Bounds::new(0, 0, 1000, 1000).unwrap(),
+            Bounds::new(2000, 2000, 3000, 3000).unwrap(),
+        ];
+        let world = vec![Bounds::WORLD];
+        assert!(bounds_area(&small) < bounds_area(&world));
     }
 }

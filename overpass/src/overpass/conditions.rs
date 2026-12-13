@@ -11,7 +11,7 @@ use std::{borrow::Cow, cmp::Ordering, sync::LazyLock};
 const MAX_NODES: usize = 128;
 const MAX_DEPTH: usize = 32;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Metric {
     Length,
@@ -25,7 +25,7 @@ pub(crate) enum Metric {
     VertexCount,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Condition {
     Value {
@@ -53,7 +53,7 @@ pub(crate) enum Condition {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) enum Operator {
     #[serde(rename = "||")]
     Or,
@@ -85,6 +85,17 @@ impl Condition {
     pub(crate) fn validate_one(&self) -> Result<(), String> {
         let mut remaining = MAX_NODES;
         self.validate(1, &mut remaining)
+    }
+
+    pub(crate) fn uses_geometry(&self) -> bool {
+        match self {
+            Self::Value { .. } | Self::Tag { .. } => false,
+            Self::Metric { metric } => !matches!(metric, Metric::BboxDiag),
+            Self::Not { arg } | Self::Number { arg } | Self::IsNumber { arg } => {
+                arg.uses_geometry()
+            }
+            Self::Binary { left, right, .. } => left.uses_geometry() || right.uses_geometry(),
+        }
     }
 
     fn validate(&self, depth: usize, remaining: &mut usize) -> Result<(), String> {

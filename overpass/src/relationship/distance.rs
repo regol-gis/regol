@@ -178,20 +178,19 @@ impl DistanceIndex {
         } else {
             None
         };
-        let search = if let (Some(c), Some(range)) = (origin, self.bearing) {
-            if self.min_threshold.is_none() {
-                super::directional::wedge_aabb(c, self.threshold.get::<meter>(), range)
-            } else {
-                Box3::from_corners(
-                    b.lower().map(|v| v - self.padding),
-                    b.upper().map(|v| v + self.padding),
-                )
-            }
-        } else {
+        let padded_bounds = || {
             Box3::from_corners(
                 b.lower().map(|v| v - self.padding),
                 b.upper().map(|v| v + self.padding),
             )
+        };
+        let search = if let (Geometry::Point(c), Some(range)) = (candidate, self.bearing)
+            && self.min_threshold.is_none()
+        {
+            super::directional::wedge_aabb_if_tight(*c, self.threshold.get::<meter>(), range)
+                .unwrap_or_else(padded_bounds)
+        } else {
+            padded_bounds()
         };
         let mut hits = 0usize;
         for reference in self.references.locate_in_envelope_intersecting(search) {
@@ -205,19 +204,18 @@ impl DistanceIndex {
             };
             match &reference.data {
                 Reference::Point(p) => {
-                    if self.min_threshold.is_none() && !bearing_ok(Some(*p)) {
+                    if !bearing_ok(Some(*p)) {
                         continue;
                     }
                     let Some(d) = candidate.distance(&Geometry::Point(*p)) else {
                         continue;
                     };
                     if let Some(min_d) = self.min_threshold
-                        && d < min_d
-                        && bearing_ok(Some(*p))
+                        && d <= min_d
                     {
                         return Ok(false);
                     }
-                    if d <= self.threshold && bearing_ok(Some(*p)) {
+                    if d <= self.threshold {
                         hits += 1;
                     }
                 }

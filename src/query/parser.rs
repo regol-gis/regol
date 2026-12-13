@@ -152,11 +152,8 @@ impl Parser<'_> {
                 if self.eat(']') {
                     if negated {
                         // De Morgan: ![k1|k2] means (!k1 AND !k2).
+                        self.add_predicates(branch_selectors.len().saturating_mul(keys.len()))?;
                         for key in keys {
-                            self.predicates += 1;
-                            if self.predicates > 1024 {
-                                return Err(self.error("query exceeds 1024 predicates"));
-                            }
                             for sel in &mut branch_selectors {
                                 sel.predicates.push(Predicate::falsy(key.clone()));
                             }
@@ -272,11 +269,8 @@ impl Parser<'_> {
                     return Err(self.error("expected ]"));
                 }
                 if is_negated {
+                    self.add_predicates(branch_selectors.len().saturating_mul(keys.len()))?;
                     for key in keys {
-                        self.predicates += 1;
-                        if self.predicates > 1024 {
-                            return Err(self.error("query exceeds 1024 predicates"));
-                        }
                         for sel in &mut branch_selectors {
                             sel.predicates.push(Predicate {
                                 key: key.clone(),
@@ -303,6 +297,14 @@ impl Parser<'_> {
         Ok(Query::from_selectors(selectors))
     }
 
+    fn add_predicates(&mut self, added: usize) -> Result<()> {
+        self.predicates = self.predicates.saturating_add(added);
+        if self.predicates > 1024 {
+            return Err(self.error("query exceeds 1024 predicates"));
+        }
+        Ok(())
+    }
+
     fn expand_or_keys(
         &mut self,
         branch_selectors: &mut Vec<Selector>,
@@ -311,10 +313,7 @@ impl Parser<'_> {
         test: Test,
     ) -> Result<()> {
         if keys.len() == 1 {
-            self.predicates += 1;
-            if self.predicates > 1024 {
-                return Err(self.error("query exceeds 1024 predicates"));
-            }
+            self.add_predicates(branch_selectors.len())?;
             let key = keys.into_iter().next().unwrap();
             for sel in branch_selectors {
                 sel.predicates.push(Predicate {
@@ -328,10 +327,12 @@ impl Parser<'_> {
         if total > 256 {
             return Err(self.error("query exceeds 256 selectors"));
         }
-        self.predicates += keys.len();
-        if self.predicates > 1024 {
-            return Err(self.error("query exceeds 1024 predicates"));
-        }
+        let existing_branch_preds: usize =
+            branch_selectors.iter().map(|s| s.predicates.len()).sum();
+        let added = existing_branch_preds
+            .saturating_mul(keys.len() - 1)
+            .saturating_add(branch_selectors.len().saturating_mul(keys.len()));
+        self.add_predicates(added)?;
         let mut expanded = Vec::with_capacity(branch_selectors.len() * keys.len());
         for sel in branch_selectors.drain(..) {
             for key in &keys {

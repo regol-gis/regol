@@ -302,3 +302,138 @@ fn within_bounds_derives_and_clips_to_catchment_box() {
     assert!(in_tight.is_subset(&in_wide));
     assert_eq!(in_wide, all_cafes);
 }
+
+#[test]
+fn tier2_edge_cases_and_regression_guards() {
+    let lib = Library::new(MONACO).unwrap();
+
+    // within_bounds with $geometry must return an error, not panic.
+    let geom_err = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "geometry": {"type": "Point", "coordinates": [7.42, 43.73]},
+            "sets": [
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_bounds", "reference": "geometry", "meters": 50.0}
+                ]}
+            ]
+        }),
+    );
+    assert!(geom_err.is_err());
+
+    // Disjoint within_bounds filters return empty cleanly.
+    let disjoint_actual = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "sw", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_distance", "reference": "geometry", "meters": 100.0}
+                ]},
+                {"name": "far_east", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_distance", "reference": "geometry", "minMeters": 1200.0, "meters": 3000.0}
+                ]},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_bounds", "reference": "sw", "meters": 0.0},
+                    {"predicate": "within_bounds", "reference": "far_east", "meters": 0.0}
+                ]}
+            ],
+            "geometry": {"type": "Point", "coordinates": [7.412, 43.726]}
+        }),
+    )
+    .unwrap();
+    assert!(disjoint_actual.is_empty());
+
+    // bearing: [0.0, 360.0] matches all directions identically to no bearing filter.
+    let no_bearing = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "stops", "source": "n[highway=bus_stop]", "filters": []},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_distance", "reference": "stops", "meters": 200.0}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    let full_circle = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "stops", "source": "n[highway=bus_stop]", "filters": []},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "within_distance", "reference": "stops", "meters": 200.0, "bearing": [0.0, 360.0]}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(full_circle, no_bearing);
+
+    let clear_full = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "stops", "source": "n[highway=bus_stop]", "filters": []},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"predicate": "clear_cone", "reference": "stops", "meters": 200.0, "bearing": [0.0, 360.0]}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(clear_full.is_disjoint(&no_bearing));
+
+    // RelativeBearing with maxDistance narrows matches to nearby anchor/target pairs.
+    let rel_unbounded = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "stops", "source": "n[highway=bus_stop]", "filters": []},
+                {"name": "benches", "source": "n[amenity=bench]", "filters": []},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"anchor": "stops", "target": "benches", "bearing": [1.0, 179.0]}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    let rel_bounded = ids_from_plan(
+        &lib,
+        json!({
+            "windows": [WINDOW],
+            "show": ["c"],
+            "sets": [
+                {"name": "stops", "source": "n[highway=bus_stop]", "filters": []},
+                {"name": "benches", "source": "n[amenity=bench]", "filters": []},
+                {"name": "c", "source": "n[amenity=cafe]", "filters": [
+                    {"anchor": "stops", "target": "benches", "bearing": [1.0, 179.0], "maxDistance": 100.0}
+                ]}
+            ]
+        }),
+    )
+    .unwrap();
+    assert!(rel_bounded.is_subset(&rel_unbounded));
+    assert!(rel_bounded.len() < rel_unbounded.len());
+
+    // GOQL OR-key expansion enforces the 1,024-predicate budget across expanded selectors.
+    // 2^8 = 256 selectors x 8 predicates = 2,048 predicates > 1,024.
+    let err = Query::parse("n[a|b][c|d][e|f][g|h][i|j][k|l][m|n][o|p]").unwrap_err();
+    assert!(err.to_string().contains("1024 predicates"), "err={err}");
+
+    // Overpass (if:...) with geometry metrics skips unusable geometries rather than aborting.
+    let all_nwr_metric = ids_from_ql(&lib, "nwr({{bbox}})(if:length() >= 0); out;").unwrap();
+    assert!(!all_nwr_metric.is_empty());
+}

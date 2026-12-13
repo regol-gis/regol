@@ -59,6 +59,11 @@ pub(crate) fn initial_bearing_deg(from: Point, to: Point) -> Option<f64> {
 }
 
 pub(crate) fn bearing_in_range(az: f64, lo: f64, hi: f64) -> bool {
+    let az = az.rem_euclid(360.0);
+    let az = if az >= 360.0 { 0.0 } else { az };
+    if lo == 0.0 && hi == 360.0 {
+        return true;
+    }
     let lo = lo.rem_euclid(360.0);
     let hi = hi.rem_euclid(360.0);
     if lo <= hi {
@@ -107,6 +112,9 @@ fn destination_point(origin: Point, radius_m: f64, azimuth_deg: f64) -> Option<P
 }
 
 fn bearing_span_deg(lo: f64, hi: f64) -> f64 {
+    if lo == 0.0 && hi == 360.0 {
+        return 360.0;
+    }
     let lo = lo.rem_euclid(360.0);
     let hi = hi.rem_euclid(360.0);
     if lo <= hi { hi - lo } else { (360.0 - lo) + hi }
@@ -117,7 +125,25 @@ pub(crate) fn wedge_polygon(origin: Point, radius_m: f64, [lo, hi]: [f64; 2]) ->
         return Some(Geometry::Point(origin));
     }
     let span = bearing_span_deg(lo, hi);
+    if span == 0.0 {
+        let dest = destination_point(origin, radius_m, lo.rem_euclid(360.0))?;
+        return Some(Geometry::LineString(vec![origin, dest]));
+    }
     let steps = ((span / 15.0).ceil() as usize).clamp(2, 24);
+    if span >= 360.0 {
+        let mut ring = Vec::with_capacity(steps + 1);
+        for i in 0..steps {
+            let az = (lo + 360.0 * (i as f64 / steps as f64)).rem_euclid(360.0);
+            ring.push(destination_point(origin, radius_m, az)?);
+        }
+        if let Some(&first) = ring.first() {
+            ring.push(first);
+        }
+        return Some(Geometry::Polygon(Polygon {
+            exterior: ring,
+            interiors: Vec::new(),
+        }));
+    }
     let mut ring = Vec::with_capacity(steps + 3);
     ring.push(origin);
     for i in 0..=steps {
@@ -129,6 +155,20 @@ pub(crate) fn wedge_polygon(origin: Point, radius_m: f64, [lo, hi]: [f64; 2]) ->
         exterior: ring,
         interiors: Vec::new(),
     }))
+}
+
+pub(crate) fn wedge_aabb_if_tight(
+    origin: Point,
+    radius_m: f64,
+    range: [f64; 2],
+) -> Option<AABB<[f64; 3]>> {
+    // Keep wedge broad-phase strictly within radii and latitudes where
+    // destination_point never clamps and the linear sagitta margin exceeds
+    // the spherical chord bulge (1 - cos(r/2)).
+    if radius_m > 500_000.0 || origin.lon_lat().latitude.get::<degree>().abs() > 80.0 {
+        return None;
+    }
+    Some(wedge_aabb(origin, radius_m, range))
 }
 
 pub(crate) fn wedge_aabb(origin: Point, radius_m: f64, [lo, hi]: [f64; 2]) -> AABB<[f64; 3]> {
@@ -186,7 +226,14 @@ impl ClearConeIndex {
         let Some(origin) = candidate.centroid() else {
             return Ok(true);
         };
-        let search = wedge_aabb(origin, self.meters, self.bearing);
+        let search = wedge_aabb_if_tight(origin, self.meters, self.bearing).unwrap_or_else(|| {
+            let ov = unit_vector(origin);
+            let pad = (self.meters / EARTH_RADIUS).min(2.0) + PADDING;
+            AABB::from_corners(
+                ov.map(|v| (v - pad).max(-1.0)),
+                ov.map(|v| (v + pad).min(1.0)),
+            )
+        });
         let threshold = Length::new::<meter>(self.meters);
         let mut wedge_filter: Option<SpatialFilter> = None;
         for entry in self.references.locate_in_envelope_intersecting(search) {
@@ -307,7 +354,7 @@ impl RelativeBearingIndex {
         let Some(bt) = initial_bearing_deg(p, target.data) else {
             return Ok(false);
         };
-        let rel = (bt - ba).rem_euclid(360.0);
+        let rel = bt - ba;
         Ok(bearing_in_range(rel, self.bearing[0], self.bearing[1]))
     }
 }
@@ -335,13 +382,34 @@ impl SideOfWayIndex {
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
         let mut entries = Vec::new();
+        fn arc_rect(a: Point, b: Point) -> Rectangle<[f64; 3]> {
+            let av = unit_vector(a);
+            let bv = unit_vector(b);
+            let cos_theta = dot(av, bv).clamp(-1.0, 1.0);
+            if cos_theta <= 0.0 {
+                return Rectangle::from_corners([-1.0; 3], [1.0; 3]);
+            }
+            // Any point on the shorter great-circle arc differs componentwise from
+            // the linear chord by at most (1 / cos(theta/2) - 1).
+            let cos_half = ((1.0 + cos_theta) * 0.5).sqrt();
+            let bulge = (cos_half.recip() - 1.0) + PADDING;
+            let lower = [
+                (av[0].min(bv[0]) - bulge).max(-1.0),
+                (av[1].min(bv[1]) - bulge).max(-1.0),
+                (av[2].min(bv[2]) - bulge).max(-1.0),
+            ];
+            let upper = [
+                (av[0].max(bv[0]) + bulge).min(1.0),
+                (av[1].max(bv[1]) + bulge).min(1.0),
+                (av[2].max(bv[2]) + bulge).min(1.0),
+            ];
+            Rectangle::from_corners(lower, upper)
+        }
         fn push_path(points: &[Point], close: bool, entries: &mut Vec<SegmentEntry>) {
             for pair in points.windows(2) {
                 if pair[0] != pair[1] {
-                    let a = unit_vector(pair[0]);
-                    let b = unit_vector(pair[1]);
                     entries.push(GeomWithData::new(
-                        Rectangle::from_corners(a, b),
+                        arc_rect(pair[0], pair[1]),
                         (pair[0], pair[1]),
                     ));
                 }
@@ -350,10 +418,7 @@ impl SideOfWayIndex {
                 && let (Some(&last), Some(&first)) = (points.last(), points.first())
                 && last != first
             {
-                entries.push(GeomWithData::new(
-                    Rectangle::from_corners(unit_vector(last), unit_vector(first)),
-                    (last, first),
-                ));
+                entries.push(GeomWithData::new(arc_rect(last, first), (last, first)));
             }
         }
         fn collect_geom(g: &Geometry, entries: &mut Vec<SegmentEntry>) {
@@ -369,6 +434,9 @@ impl SideOfWayIndex {
                 Geometry::MultiPolygon(ps) => {
                     for p in ps {
                         push_path(&p.exterior, true, entries);
+                        for h in &p.interiors {
+                            push_path(h, true, entries);
+                        }
                     }
                 }
                 Geometry::Collection(items) => {
@@ -418,13 +486,18 @@ impl SideOfWayIndex {
         let Some((_, (a, b))) = best else {
             return Ok(false);
         };
-        // On a right-handed unit sphere, (A × B) · P < 0 is strictly right of A -> B,
-        // and (A × B) · P > 0 is strictly left of A -> B.
-        let triple = dot(cross(unit_vector(a), unit_vector(b)), pv);
+        // On a right-handed unit sphere, (A × B) / |A × B| · P = sin(signed cross-track angle):
+        // negative strictly right of A -> B, positive strictly left of A -> B.
+        let normal = cross(unit_vector(a), unit_vector(b));
+        let normal_len = dot(normal, normal).sqrt();
+        if normal_len == 0.0 {
+            return Ok(false);
+        }
+        let signed_sin = dot(normal, pv) / normal_len;
         const EPS: f64 = 1e-12;
         Ok(match self.side {
-            Side::Right => triple < -EPS,
-            Side::Left => triple > EPS,
+            Side::Right => signed_sin < -EPS,
+            Side::Left => signed_sin > EPS,
         })
     }
 }
@@ -449,8 +522,15 @@ pub(crate) fn catchment_bounds<S: Source>(
         max_x = max_x.max(b.max.x);
         max_y = max_y.max(b.max.y);
     }
-    let sw = Point { x: min_x, y: min_y }.lon_lat();
-    let ne = Point { x: max_x, y: max_y }.lon_lat();
+    let raw = Bounds {
+        min: Point { x: min_x, y: min_y },
+        max: Point { x: max_x, y: max_y },
+    };
+    if pad_m == 0.0 {
+        return Ok(Some(raw));
+    }
+    let sw = raw.min.lon_lat();
+    let ne = raw.max.lon_lat();
     let dlat = (pad_m / EARTH_RADIUS).to_degrees();
     let south = (sw.latitude.get::<degree>() - dlat).max(-MAX_MERCATOR_LAT_DEG);
     let north = (ne.latitude.get::<degree>() + dlat).min(MAX_MERCATOR_LAT_DEG);
@@ -458,6 +538,103 @@ pub(crate) fn catchment_bounds<S: Source>(
     let dlon = (pad_m / (EARTH_RADIUS * max_lat_cos)).to_degrees();
     let west = (sw.longitude.get::<degree>() - dlon).max(-180.0);
     let east = (ne.longitude.get::<degree>() + dlon).min(180.0);
-    let bounds = crate::geometry::project_box([west, south, east, north])?;
+    let padded = crate::geometry::project_box([west, south, east, north])?;
+    let bounds = Bounds {
+        min: Point {
+            x: padded.min.x.min(raw.min.x),
+            y: padded.min.y.min(raw.min.y),
+        },
+        max: Point {
+            x: padded.max.x.max(raw.max.x),
+            y: padded.max.y.max(raw.max.y),
+        },
+    };
     Ok(Some(bounds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(lon: f64, lat: f64) -> Point {
+        LonLat {
+            longitude: Longitude::new::<degree>(lon).unwrap(),
+            latitude: Latitude::new::<degree>(lat).unwrap(),
+        }
+        .project()
+    }
+
+    #[test]
+    fn bearing_range_handles_full_circle_and_sub_ulp_wrap() {
+        for az in [0.0, 45.0, 180.0, 270.0, 359.999, -1e-17] {
+            assert!(bearing_in_range(az, 0.0, 360.0), "az={az}");
+        }
+        assert!(bearing_in_range(-1e-17, 0.0, 90.0));
+        assert!(bearing_in_range(0.0, 180.0, 360.0));
+        assert!(!bearing_in_range(90.0, 180.0, 360.0));
+        assert!(bearing_in_range(350.0, 315.0, 45.0));
+        assert!(bearing_in_range(10.0, 315.0, 45.0));
+        assert!(!bearing_in_range(180.0, 315.0, 45.0));
+
+        assert_eq!(bearing_span_deg(0.0, 360.0), 360.0);
+        let full = wedge_polygon(pt(7.42, 43.73), 100.0, [0.0, 360.0]).unwrap();
+        assert!(matches!(full, Geometry::Polygon(_)));
+        assert!(full.area().get::<regol::units::area::square_meter>() > 25_000.0);
+
+        let ray = wedge_polygon(pt(7.42, 43.73), 100.0, [90.0, 90.0]).unwrap();
+        assert!(matches!(ray, Geometry::LineString(_)));
+    }
+
+    #[test]
+    fn side_of_way_detects_short_segments_and_long_great_circle_arcs() {
+        // 5 m northbound segment (~0.000045 deg lat) with points 3 m right/left (~0.000027 deg lon).
+        // Unnormalized (A x B) . P would be ~3.7e-13 < 1e-12 and falsely drop both sides.
+        let short_way = Geometry::LineString(vec![pt(0.0, 0.0), pt(0.0, 0.000045)]);
+        let right_idx = SideOfWayIndex::from_geometries(
+            std::slice::from_ref(&short_way),
+            Side::Right,
+            20.0,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let left_idx = SideOfWayIndex::from_geometries(
+            std::slice::from_ref(&short_way),
+            Side::Left,
+            20.0,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let right_pt = Geometry::Point(pt(0.000027, 0.000022));
+        let left_pt = Geometry::Point(pt(-0.000027, 0.000022));
+        assert!(right_idx.matches(&right_pt).unwrap());
+        assert!(!right_idx.matches(&left_pt).unwrap());
+        assert!(left_idx.matches(&left_pt).unwrap());
+        assert!(!left_idx.matches(&right_pt).unwrap());
+
+        // Long high-latitude great-circle segment whose midpoint bulges north of the chord AABB.
+        let long_arc = Geometry::LineString(vec![pt(-10.0, 60.0), pt(10.0, 60.0)]);
+        let mid_lat = (60_f64.to_radians().tan() / 10_f64.to_radians().cos())
+            .atan()
+            .to_degrees();
+        let north_of_mid = Geometry::Point(pt(0.0, mid_lat + 0.0002));
+        let south_of_mid = Geometry::Point(pt(0.0, mid_lat - 0.0002));
+        let left_arc = SideOfWayIndex::from_geometries(
+            std::slice::from_ref(&long_arc),
+            Side::Left,
+            50.0,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let right_arc = SideOfWayIndex::from_geometries(
+            std::slice::from_ref(&long_arc),
+            Side::Right,
+            50.0,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(left_arc.matches(&north_of_mid).unwrap());
+        assert!(!left_arc.matches(&south_of_mid).unwrap());
+        assert!(right_arc.matches(&south_of_mid).unwrap());
+        assert!(!right_arc.matches(&north_of_mid).unwrap());
+    }
 }
