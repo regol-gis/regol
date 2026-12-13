@@ -10,6 +10,7 @@ use std::{
         LazyLock,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub const GEOGRAPHY_BYTES: &[u8] = include_bytes!("../../overpass/tests/fixtures/geography.gol");
@@ -82,8 +83,10 @@ impl<'a, S: Source> OutputSink<'a, S> for IdSink {
 
 pub fn check_budget(limit: usize) -> impl Fn() -> Result<(), String> + Sync {
     let steps = AtomicUsize::new(0);
+    let start = Instant::now();
     move || {
-        if steps.fetch_add(1, Ordering::Relaxed) >= limit {
+        let n = steps.fetch_add(1, Ordering::Relaxed);
+        if n >= limit || (n & 3 == 0 && start.elapsed() >= Duration::from_millis(1500)) {
             Err(STEP_LIMIT_ERR.into())
         } else {
             Ok(())

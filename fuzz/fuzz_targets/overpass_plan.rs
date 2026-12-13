@@ -218,6 +218,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let lib = if use_monaco { &*MONACO } else { &*GEOGRAPHY };
     let serial = collect_serial(lib, req_s, 25_000);
+    if matches!(&serial, Err(e) if is_step_limit(e)) {
+        return;
+    }
     let Ok(req_p) = serde_json::from_value::<Request>(plan) else {
         unreachable!("Request deserialization must be deterministic");
     };

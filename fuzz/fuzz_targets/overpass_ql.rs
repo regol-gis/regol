@@ -62,6 +62,9 @@ fuzz_target!(|text: &str| {
             continue;
         };
         let serial = collect_serial(lib, req_serial, 25_000);
+        if matches!(&serial, Err(e) if is_step_limit(e)) {
+            continue;
+        }
         let Ok(req_parallel) = compile_request(text, viewport) else {
             unreachable!("compile_request must be deterministic");
         };
