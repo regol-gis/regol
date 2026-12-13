@@ -68,30 +68,38 @@ enum Reference {
 
 pub(crate) struct Around {
     meters: f64,
+    min_meters: Option<f64>,
     reference: Reference,
 }
 
 impl Around {
-    fn new(meters: f64, segments: impl IntoIterator<Item = Segment>) -> Self {
+    fn new(
+        meters: f64,
+        min_meters: Option<f64>,
+        segments: impl IntoIterator<Item = Segment>,
+    ) -> Self {
         Self {
             meters,
+            min_meters: min_meters.filter(|&m| m > 0.0),
             reference: Reference::Projected(segment_index(meters, segments, Segment::endpoints)),
         }
     }
 
-    pub(in crate::overpass) fn point(meters: f64, point: LonLat) -> Self {
+    pub(in crate::overpass) fn point(meters: f64, min_meters: Option<f64>, point: LonLat) -> Self {
         if let Some(p) = project_grid_point(point) {
-            return Self::new(meters, [Segment(p, p)]);
+            return Self::new(meters, min_meters, [Segment(p, p)]);
         }
         // Candidate arcs can reach latitudes beyond the Mercator grid.
         Self {
             meters,
+            min_meters: min_meters.filter(|&m| m > 0.0),
             reference: Reference::PolarPoint(geographic_vector(point)),
         }
     }
 
     pub(in crate::overpass) fn polyline(
         meters: f64,
+        min_meters: Option<f64>,
         points: &[[f64; 2]],
         vertices: &mut usize,
         check: &impl Fn() -> Result<(), String>,
@@ -113,7 +121,7 @@ impl Around {
             let segments = positions
                 .windows(2)
                 .map(|pair| Segment(pair[0].0.unwrap(), pair[1].0.unwrap()));
-            let around = Self::new(meters, segments);
+            let around = Self::new(meters, min_meters, segments);
             check()?;
             return Ok(around);
         }
@@ -127,12 +135,14 @@ impl Around {
         check()?;
         Ok(Self {
             meters,
+            min_meters: min_meters.filter(|&m| m > 0.0),
             reference: Reference::Geographic(index),
         })
     }
 
     pub(in crate::overpass) fn from_set<S: Source>(
         meters: f64,
+        min_meters: Option<f64>,
         features: &[Feature<'_, S>],
         bad: &mut HashSet<FeatureId>,
         vertices: &mut usize,
@@ -165,7 +175,7 @@ impl Around {
             }
         }
         drop(unique);
-        Ok(Self::new(meters, segments))
+        Ok(Self::new(meters, min_meters, segments))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -182,15 +192,32 @@ impl Around {
         check: &impl Fn() -> Result<(), String>,
     ) -> regol::Result<bool> {
         let mut check_periodically = periodic_check(check);
-        let matched = visit_paths(feature, |shape| {
+        let mut within_max = false;
+        let flow = visit_paths(feature, |shape| {
             visit_segments(shape, |segment| {
                 check_periodically()?;
                 let [start, end] = segment.endpoints();
+                let mut observe = |dist_m: f64| -> ControlFlow<bool> {
+                    if let Some(min_m) = self.min_meters {
+                        if dist_m < min_m {
+                            return ControlFlow::Break(false);
+                        }
+                        if dist_m <= self.meters {
+                            within_max = true;
+                        }
+                        ControlFlow::Continue(())
+                    } else if dist_m <= self.meters {
+                        ControlFlow::Break(true)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
                 match &self.reference {
                     Reference::PolarPoint(center) => {
                         let arc = Arc::new(start, end);
-                        if arc.distance_to_point(*center, 0.0) * EARTH_RADIUS <= self.meters {
-                            return Ok(ControlFlow::Break(()));
+                        let dist_m = arc.distance_to_point(*center, 0.0) * EARTH_RADIUS;
+                        if let ControlFlow::Break(result) = observe(dist_m) {
+                            return Ok(ControlFlow::Break(result));
                         }
                     }
                     Reference::Projected(index) => {
@@ -198,12 +225,12 @@ impl Around {
                         for item in index.locate_in_envelope_intersecting(envelope(start, end, 0.0))
                         {
                             check_periodically()?;
-                            if candidate
+                            if let Some(d) = candidate
                                 .get_or_insert_with(|| segment.geometry())
                                 .distance(&item.data.geometry())
-                                .is_some_and(|d| d.get::<meter>() <= self.meters)
+                                && let ControlFlow::Break(result) = observe(d.get::<meter>())
                             {
-                                return Ok(ControlFlow::Break(()));
+                                return Ok(ControlFlow::Break(result));
                             }
                         }
                     }
@@ -215,10 +242,13 @@ impl Around {
                             let distance = candidate
                                 .get_or_insert_with(|| Arc::new(start, end))
                                 .distance(item.data);
-                            if distance <= ANGULAR_TOLERANCE
-                                || distance * EARTH_RADIUS <= self.meters
-                            {
-                                return Ok(ControlFlow::Break(()));
+                            let dist_m = if distance <= ANGULAR_TOLERANCE {
+                                0.0
+                            } else {
+                                distance * EARTH_RADIUS
+                            };
+                            if let ControlFlow::Break(result) = observe(dist_m) {
+                                return Ok(ControlFlow::Break(result));
                             }
                         }
                     }
@@ -226,7 +256,10 @@ impl Around {
                 Ok(ControlFlow::Continue(()))
             })
         })?;
-        Ok(matched.is_break())
+        Ok(match flow {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(()) => within_max,
+        })
     }
 
     pub(super) fn windows(
@@ -557,7 +590,7 @@ mod tests {
     fn long_diagonal_reference_scans_a_corridor_and_can_cancel() {
         let project = |point| geometry::geographic_point(point).unwrap().project();
         let points = [[-30.0, -20.0], [30.0, 20.0]];
-        let around = Around::polyline(100.0, &points, &mut 0, &|| Ok(())).unwrap();
+        let around = Around::polyline(100.0, None, &points, &mut 0, &|| Ok(())).unwrap();
         let windows = around.windows(&|| Ok(())).unwrap();
         let covers = |point| windows.iter().any(|window| window.contains(project(point)));
         assert!(windows.len() > 100);
@@ -568,12 +601,12 @@ mod tests {
             Err("cancelled".into())
         );
         assert!(matches!(
-            Around::polyline(100.0, &points, &mut 0, &|| Err("cancelled".into())),
+            Around::polyline(100.0, None, &points, &mut 0, &|| Err("cancelled".into())),
             Err(message) if message == "cancelled"
         ));
         let mut vertices = crate::MAX_VERTICES;
         assert!(matches!(
-            Around::polyline(100.0, &points, &mut vertices, &|| Ok(())),
+            Around::polyline(100.0, None, &points, &mut vertices, &|| Ok(())),
             Err(message) if message.contains("Reference vertex limit")
         ));
     }
@@ -581,7 +614,7 @@ mod tests {
     #[test]
     fn long_polyline_honors_the_search_window_limit() {
         let points = [[-80.0, 0.0], [80.0, 0.0], [80.0, 50.0], [-80.0, 50.0]];
-        let around = Around::polyline(25.0, &points, &mut 0, &|| Ok(())).unwrap();
+        let around = Around::polyline(25.0, None, &points, &mut 0, &|| Ok(())).unwrap();
         assert!(matches!(
             around.windows(&|| Ok(())),
             Err(message) if message.contains("too many search windows")
@@ -591,7 +624,11 @@ mod tests {
     #[test]
     fn dateline_windows_cover_both_sides() {
         let project = |point| geometry::geographic_point(point).unwrap().project();
-        let around = Around::point(500.0, geometry::geographic_point([179.999, 0.0]).unwrap());
+        let around = Around::point(
+            500.0,
+            None,
+            geometry::geographic_point([179.999, 0.0]).unwrap(),
+        );
         let windows = around.windows(&|| Ok(())).unwrap();
         assert_eq!(windows.len(), 2);
         assert!(
@@ -617,7 +654,7 @@ mod tests {
                 .get::<meter>(),
             0.0,
         );
-        let windows = Around::point(0.0, east.lon_lat())
+        let windows = Around::point(0.0, None, east.lon_lat())
             .windows(&|| Ok(()))
             .unwrap();
         assert!(windows.iter().any(|window| window.contains(west)));

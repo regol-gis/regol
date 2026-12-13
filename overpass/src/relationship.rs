@@ -13,15 +13,27 @@ use std::collections::HashSet;
 
 type IndexedFilter = GeomWithData<Rectangle<[f64; 2]>, SpatialFilter>;
 
+pub(crate) struct SpatialSpec {
+    pub(crate) predicate: SpatialPredicate,
+    pub(crate) min_distance: Option<Length>,
+    pub(crate) min_count: usize,
+}
+
 pub(crate) enum Matcher {
     Never,
     Goql(regol::Query),
+    Condition(crate::overpass::Condition),
     Single(SpatialFilter),
+    SingleAnnulus {
+        max: SpatialFilter,
+        min: SpatialFilter,
+    },
     Distance(DistanceIndex),
     Overpass(crate::overpass::SpatialMatcher),
     Any {
         filters: RTree<IndexedFilter>,
         disjoint: bool,
+        min_count: usize,
     },
 }
 
@@ -32,9 +44,14 @@ fn corners(b: Bounds) -> ([f64; 2], [f64; 2]) {
     )
 }
 
-pub(crate) fn predicate(name: &str, meters: Option<f64>) -> Result<SpatialPredicate, String> {
+pub(crate) fn predicate(
+    name: &str,
+    meters: Option<f64>,
+    min_meters: Option<f64>,
+    min_count: Option<usize>,
+) -> Result<SpatialSpec, String> {
     use SpatialPredicate::*;
-    Ok(match name {
+    let predicate = match name {
         "intersects" => Intersects,
         "within" => Within,
         "contains" => Contains,
@@ -49,6 +66,35 @@ pub(crate) fn predicate(name: &str, meters: Option<f64>) -> Result<SpatialPredic
                 .ok_or("Enter a finite, nonnegative distance in metres.")?,
         )),
         _ => return Err(format!("Unknown spatial relationship {name}.")),
+    };
+    let min_count = match min_count {
+        None => 1,
+        Some(0) => return Err("Minimum match count must be a positive integer.".into()),
+        Some(n) if predicate == Disjoint && n > 1 => {
+            return Err("disjoint does not take a minimum match count.".into());
+        }
+        Some(n) => n,
+    };
+    let min_distance = match min_meters {
+        None => None,
+        Some(_) if !matches!(predicate, WithinDistance(_)) => {
+            return Err("A minimum distance range is only supported with within_distance.".into());
+        }
+        Some(min) => {
+            let max = meters.unwrap_or(0.0);
+            if !min.is_finite() || min < 0.0 {
+                return Err("Enter a finite, nonnegative minimum distance in metres.".into());
+            }
+            if min > max {
+                return Err("Minimum distance cannot exceed maximum distance.".into());
+            }
+            (min > 0.0).then(|| Length::new::<meter>(min))
+        }
+    };
+    Ok(SpatialSpec {
+        predicate,
+        min_distance,
+        min_count,
     })
 }
 
@@ -63,14 +109,30 @@ pub(crate) fn assembled<'g, S: Source>(
 }
 
 impl Matcher {
+    pub(crate) fn from_geometry(spec: SpatialSpec, geometry: &Geometry) -> Result<Self, String> {
+        if spec.min_count > 1 && spec.predicate != SpatialPredicate::Disjoint {
+            return Ok(Self::Never);
+        }
+        if let Some(min_distance) = spec.min_distance {
+            let max = SpatialFilter::new(spec.predicate, geometry).map_err(|e| e.to_string())?;
+            let min = SpatialFilter::new(SpatialPredicate::WithinDistance(min_distance), geometry)
+                .map_err(|e| e.to_string())?;
+            return Ok(Self::SingleAnnulus { max, min });
+        }
+        SpatialFilter::new(spec.predicate, geometry)
+            .map(Self::Single)
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn from_set<S: Source>(
-        predicate: SpatialPredicate,
+        spec: SpatialSpec,
         members: &[Feature<'_, S>],
         skipped: &mut HashSet<FeatureId>,
         mut observe: impl FnMut(&Geometry),
         vertices: &mut usize,
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
+        let predicate = spec.predicate;
         let mut distance = Vec::new();
         let mut filters = Vec::new();
         let disjoint = predicate == SpatialPredicate::Disjoint;
@@ -113,20 +175,29 @@ impl Matcher {
             }
         }
         if let SpatialPredicate::WithinDistance(threshold) = predicate {
+            if distance.len() < spec.min_count {
+                return Ok(Self::Never);
+            }
             return match distance.as_slice() {
                 [] => Ok(Self::Never),
-                [only] => SpatialFilter::new(predicate, only)
-                    .map(Self::Single)
-                    .map_err(|e| e.to_string()),
-                _ => DistanceIndex::new(distance, threshold, check).map(Self::Distance),
+                [only] => Self::from_geometry(spec, only),
+                _ => DistanceIndex::with_options(
+                    distance,
+                    threshold,
+                    spec.min_distance,
+                    spec.min_count,
+                    check,
+                )
+                .map(Self::Distance),
             };
         }
-        if filters.is_empty() && !disjoint {
+        if !disjoint && filters.len() < spec.min_count {
             return Ok(Self::Never);
         }
         Ok(Self::Any {
             filters: RTree::bulk_load(filters),
             disjoint,
+            min_count: spec.min_count,
         })
     }
 
@@ -139,6 +210,7 @@ impl Matcher {
         match self {
             Self::Never => Ok(false),
             Self::Goql(query) => query.matches(feature),
+            Self::Condition(condition) => condition.matches(feature, geometry),
             Self::Distance(index) => index.matches(assembled(feature, geometry)?),
             Self::Overpass(filter) => filter.matches(feature, check),
             Self::Single(filter) => {
@@ -149,8 +221,25 @@ impl Matcher {
                 }
                 filter.matches_geometry(assembled(feature, geometry)?)
             }
-            Self::Any { filters, disjoint } => {
+            Self::SingleAnnulus { max, min } => {
+                if let Some(b) = max.candidate_bounds()
+                    && !b.intersects(feature.bounds()?)
+                {
+                    return Ok(false);
+                }
+                let g = assembled(feature, geometry)?;
+                if min.matches_geometry(g)? {
+                    return Ok(false);
+                }
+                max.matches_geometry(g)
+            }
+            Self::Any {
+                filters,
+                disjoint,
+                min_count,
+            } => {
                 let (min, max) = corners(feature.bounds()?);
+                let mut hits = 0usize;
                 for reference in
                     filters.locate_in_envelope_intersecting(AABB::from_corners(min, max))
                 {
@@ -158,7 +247,13 @@ impl Matcher {
                         .data
                         .matches_geometry(assembled(feature, geometry)?)?
                     {
-                        return Ok(!disjoint);
+                        if *disjoint {
+                            return Ok(false);
+                        }
+                        hits += 1;
+                        if hits >= *min_count {
+                            return Ok(true);
+                        }
                     }
                 }
                 Ok(*disjoint)

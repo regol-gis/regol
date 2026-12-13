@@ -1,4 +1,4 @@
-use crate::{Feature, Geometry, Point, Polygon, Result, source::Source};
+use crate::{Bounds, Feature, Geometry, Point, Polygon, Result, source::Source};
 use crate::{
     coordinates::WORLD_WIDTH,
     units::{Area, Length, area::square_meter, length::meter},
@@ -7,7 +7,10 @@ use geo::{
     Area as _, Centroid, Coord, GeometryCollection, HasDimensions, LineString, Translate,
     dimensions::Dimensions,
 };
-use std::{f64::consts::TAU, ops::Range};
+use std::{
+    f64::consts::{PI, TAU},
+    ops::Range,
+};
 
 const EARTH_RADIUS_METERS: f64 = 6_371_008.8;
 // A few micrometres on the sphere, below the resolution of a GOL coordinate.
@@ -119,6 +122,86 @@ impl Geometry {
             .map(Length::new::<meter>)
     }
 
+    /// Ratio of great-circle endpoint chord to total path length, in `[0.0, 1.0]`.
+    ///
+    /// Returns `1.0` for a straight line, `0.0` for a closed loop, and `None` for
+    /// non-line geometries or zero-length lines.
+    pub fn straightness(&self) -> Option<f64> {
+        let Self::LineString(points) = self else {
+            return None;
+        };
+        let (first, last) = (points.first()?, points.last()?);
+        let path = path_angle(points, false);
+        if path <= ANGULAR_TOLERANCE {
+            return None;
+        }
+        let chord = Vector::from(*first).angle(Vector::from(*last));
+        Some((chord / path).clamp(0.0, 1.0))
+    }
+
+    /// Sum of absolute exterior turning angles along linear paths, in degrees.
+    ///
+    /// Consecutive identical vertices are skipped. Returns `0.0` for points,
+    /// polygons, and straight two-vertex lines.
+    pub fn total_turn_degrees(&self) -> f64 {
+        match self {
+            Self::LineString(points) => path_turn_radians(points).to_degrees(),
+            Self::Collection(items) => items.iter().map(Self::total_turn_degrees).sum(),
+            Self::Point(_) | Self::Polygon(_) | Self::MultiPolygon(_) => 0.0,
+        }
+    }
+
+    /// Polsby–Popper isoperimetric compactness `4π · area / perimeter²`, in `[0.0, 1.0]`.
+    ///
+    /// Returns `~1.0` for a circle, `~0.785` for a square, and `None` for
+    /// non-polygonal or zero-perimeter geometries.
+    pub fn compactness(&self) -> Option<f64> {
+        let perimeter = self.angular_length(false);
+        if perimeter <= ANGULAR_TOLERANCE {
+            return None;
+        }
+        let area = self.solid_angle();
+        Some(((4.0 * PI * area) / (perimeter * perimeter)).clamp(0.0, 1.0))
+    }
+
+    /// Initial great-circle bearing from the first to the last vertex of a line,
+    /// in degrees clockwise from true north (`[0.0, 360.0)`).
+    ///
+    /// Returns `None` for non-line geometries, closed loops, or coincident endpoints.
+    pub fn bearing(&self) -> Option<f64> {
+        let Self::LineString(points) = self else {
+            return None;
+        };
+        let (first, last) = (points.first()?, points.last()?);
+        if first == last {
+            return None;
+        }
+        let (lon1, lat1) = first.radians();
+        let (lon2, lat2) = last.radians();
+        let dlon = lon2 - lon1;
+        let y = dlon.sin() * lat2.cos();
+        let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+        if x == 0.0 && y == 0.0 {
+            return None;
+        }
+        let deg = y.atan2(x).to_degrees().rem_euclid(360.0);
+        Some(if deg >= 360.0 { 0.0 } else { deg })
+    }
+
+    /// Total number of stored vertices across all components.
+    pub fn vertex_count(&self) -> usize {
+        fn polygon_vertices(p: &Polygon) -> usize {
+            p.exterior.len() + p.interiors.iter().map(Vec::len).sum::<usize>()
+        }
+        match self {
+            Self::Point(_) => 1,
+            Self::LineString(points) => points.len(),
+            Self::Polygon(p) => polygon_vertices(p),
+            Self::MultiPolygon(ps) => ps.iter().map(polygon_vertices).sum(),
+            Self::Collection(items) => items.iter().map(Self::vertex_count).sum(),
+        }
+    }
+
     fn angular_length(&self, include_lines: bool) -> f64 {
         fn perimeter(polygon: &Polygon) -> f64 {
             path_angle(&polygon.exterior, true)
@@ -191,6 +274,58 @@ impl<S: Source> Feature<'_, S> {
     /// See [`Geometry::distance`] for metric and empty geometry semantics.
     pub fn distance(self, other: &Geometry) -> Result<Option<Length>> {
         Ok(self.geometry()?.distance(other))
+    }
+
+    /// Assemble the feature geometry and compute its straightness ratio.
+    /// See [`Geometry::straightness`] for semantics.
+    pub fn straightness(self) -> Result<Option<f64>> {
+        Ok(self.geometry()?.straightness())
+    }
+
+    /// Assemble the feature geometry and compute its total turning angle in degrees.
+    /// See [`Geometry::total_turn_degrees`] for semantics.
+    pub fn total_turn_degrees(self) -> Result<f64> {
+        Ok(self.geometry()?.total_turn_degrees())
+    }
+
+    /// Assemble the feature geometry and compute its Polsby–Popper compactness.
+    /// See [`Geometry::compactness`] for semantics.
+    pub fn compactness(self) -> Result<Option<f64>> {
+        Ok(self.geometry()?.compactness())
+    }
+
+    /// Assemble the feature geometry and compute its start-to-end bearing in degrees.
+    /// See [`Geometry::bearing`] for semantics.
+    pub fn bearing(self) -> Result<Option<f64>> {
+        Ok(self.geometry()?.bearing())
+    }
+
+    /// Assemble the feature geometry and count its vertices.
+    pub fn vertex_count(self) -> Result<usize> {
+        Ok(self.geometry()?.vertex_count())
+    }
+}
+
+impl Bounds {
+    /// Great-circle diagonal span of this bounding box, in metres.
+    ///
+    /// Computed directly from the stored box corners without decoding geometry.
+    pub fn diagonal(self) -> Length {
+        if self.min == self.max {
+            return Length::new::<meter>(0.0);
+        }
+        let span_x = self.min.x.abs_diff(self.max.x);
+        let radians = if span_x <= u32::MAX / 2 {
+            Vector::from(self.min).angle(Vector::from(self.max))
+        } else {
+            let mid = Point {
+                x: self.min.x.midpoint(self.max.x),
+                y: self.min.y.midpoint(self.max.y),
+            };
+            Vector::from(self.min).angle(Vector::from(mid))
+                + Vector::from(mid).angle(Vector::from(self.max))
+        };
+        Length::new::<meter>(radians * EARTH_RADIUS_METERS)
     }
 }
 
@@ -277,6 +412,31 @@ fn path_angle(points: &[Point], close: bool) -> f64 {
     }
     if close {
         total += previous.angle(first);
+    }
+    total
+}
+
+fn path_turn_radians(points: &[Point]) -> f64 {
+    let mut distinct = Vec::with_capacity(points.len());
+    for &point in points {
+        if distinct.last() != Some(&point) {
+            distinct.push(point);
+        }
+    }
+    if distinct.len() < 3 {
+        return 0.0;
+    }
+    let vectors: Vec<Vector> = distinct.into_iter().map(Vector::from).collect();
+    let mut total = 0.0;
+    for triple in vectors.windows(3) {
+        let [a, b, c] = [triple[0], triple[1], triple[2]];
+        // Project a and c onto the tangent plane at b; incoming forward tangent is -(a - (a·b)b).
+        let to_a = a.minus(b.scaled(a.dot(b)));
+        let to_c = c.minus(b.scaled(c.dot(b)));
+        if let (Some(back), Some(forward)) = (to_a.normalized(), to_c.normalized()) {
+            let incoming = back.scaled(-1.0);
+            total += incoming.angle(forward);
+        }
     }
     total
 }

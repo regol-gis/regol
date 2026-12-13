@@ -60,6 +60,8 @@ pub(super) struct Membership<'text> {
 #[derive(Serialize)]
 struct AroundSelection {
     meters: f64,
+    #[serde(rename = "minMeters", skip_serializing_if = "Option::is_none")]
+    min_meters: Option<f64>,
     #[serde(flatten)]
     target: AroundTarget,
 }
@@ -353,7 +355,18 @@ impl<'text> Parser<'text, '_> {
         // Bare `around:` uses the default set and can take coordinates, while
         // an explicitly named set (including `._`) cannot be combined with them.
         self.tokens.expect(":")?;
-        let meters = radius(&mut self.tokens)?;
+        let first = radius(&mut self.tokens)?;
+        let (min_meters, meters) = if self.tokens.take("..") {
+            let max = radius(&mut self.tokens)?;
+            if first > max {
+                return Err(self
+                    .tokens
+                    .error("Annulus minimum distance cannot exceed maximum distance."));
+            }
+            (Some(first), max)
+        } else {
+            (None, first)
+        };
         let (target, windows) = if self.tokens.take(",") {
             if reference.is_some() {
                 return Err(self.tokens.error("Choose a reference set or coordinates."));
@@ -374,7 +387,11 @@ impl<'text> Parser<'text, '_> {
             )
         };
         Ok(Around {
-            selection: AroundSelection { meters, target },
+            selection: AroundSelection {
+                meters,
+                min_meters,
+                target,
+            },
             windows,
         })
     }

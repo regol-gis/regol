@@ -4,6 +4,7 @@ mod conditions;
 pub(crate) mod scan;
 mod spatial;
 pub(crate) use center::center;
+pub(crate) use conditions::Condition;
 pub(crate) use spatial::Filter as SpatialMatcher;
 pub(crate) use spatial::{NodePosition, NodeRadius};
 
@@ -103,12 +104,22 @@ struct Proximity {
     polyline: Option<Vec<[f64; 2]>>,
     reference: Option<String>,
     meters: f64,
+    #[serde(default, rename = "minMeters")]
+    min_meters: Option<f64>,
 }
 
 impl Proximity {
     fn validate(&self) -> Result<(), String> {
         if !self.meters.is_finite() || self.meters < 0.0 {
             return Err("Radius must be finite and nonnegative.".into());
+        }
+        if let Some(min_meters) = self.min_meters {
+            if !min_meters.is_finite() || min_meters < 0.0 {
+                return Err("Minimum radius must be finite and nonnegative.".into());
+            }
+            if min_meters > self.meters {
+                return Err("Minimum radius cannot exceed maximum radius.".into());
+            }
         }
         let supplied = [
             self.point.is_some(),
@@ -307,16 +318,29 @@ impl Selection {
         }
         if let Some(around) = &self.around {
             let proximity = if let Some(point) = around.point {
-                spatial::Around::point(around.meters, geographic_point(point)?)
+                spatial::Around::point(around.meters, around.min_meters, geographic_point(point)?)
             } else if let Some(points) = &around.polyline {
-                spatial::Around::polyline(around.meters, points, vertices, check)?
+                spatial::Around::polyline(
+                    around.meters,
+                    around.min_meters,
+                    points,
+                    vertices,
+                    check,
+                )?
             } else {
                 let name = around
                     .reference
                     .as_deref()
                     .expect("validated around reference");
-                spatial::Around::from_set(around.meters, &stored[name], skipped, vertices, check)
-                    .map_err(|e| format!("${name}: {e}"))?
+                spatial::Around::from_set(
+                    around.meters,
+                    around.min_meters,
+                    &stored[name],
+                    skipped,
+                    vertices,
+                    check,
+                )
+                .map_err(|e| format!("${name}: {e}"))?
             };
             filters.push(SpatialMatcher::Around(proximity));
         }
@@ -347,8 +371,9 @@ impl Selection {
                 return Ok(false);
             }
         }
+        let mut geometry = None;
         for condition in &self.conditions {
-            if !condition.matches(f)? {
+            if !condition.matches(f, &mut geometry)? {
                 return Ok(false);
             }
         }

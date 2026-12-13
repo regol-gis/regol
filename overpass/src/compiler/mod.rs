@@ -77,6 +77,14 @@ pub fn compile(text: &str, viewport: Option<&[[f64; 4]]>) -> Result<Value> {
     .map_err(|error| error.to_string())
 }
 
+/// Compile a standalone boolean/metric condition expression (as used by `where (...)`
+/// in GOQL pipelines) into the same serialized AST used by Overpass `(if:...)`.
+pub fn compile_condition(text: &str) -> Result<Value> {
+    let mut tokens = Tokens::new(text)?;
+    let condition = conditions::Conditions::new().parse_standalone(&mut tokens)?;
+    serde_json::to_value(condition).map_err(|error| error.to_string())
+}
+
 #[derive(Serialize)]
 struct Plan<'text> {
     sets: Vec<Set<'text>>,

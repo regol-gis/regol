@@ -10,7 +10,7 @@ use crate::{
         SpatialMatcher,
         scan::{CandidateScan, node_area_windows},
     },
-    relationship::{Matcher, predicate},
+    relationship::{Matcher, SpatialSpec, predicate},
     usable_geometry,
 };
 use candidates::{Candidates, matches};
@@ -18,9 +18,7 @@ use membership::Membership;
 use outputs::{
     ExecutionStats, FeatureStatus, OutputGroup, OutputMode, OutputSink, OutputStatement, SetStats,
 };
-use regol::{
-    Bounds, Feature, FeatureId, Library, Query, SpatialFilter, SpatialPredicate, source::Source,
-};
+use regol::{Bounds, Feature, FeatureId, Library, Query, source::Source};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -85,7 +83,7 @@ impl Set {
         self.set_inputs()
             .chain(self.filters.iter().filter_map(|f| match f {
                 Filter::Spatial { reference, .. } => Some(reference.as_str()),
-                Filter::Goql { .. } => None,
+                Filter::Condition { .. } | Filter::Goql { .. } => None,
             }))
             .chain(self.overpass.iter().filter_map(|s| s.around_reference()))
     }
@@ -97,6 +95,13 @@ pub(crate) enum Filter {
         predicate: String,
         reference: String,
         meters: Option<f64>,
+        #[serde(default, rename = "minMeters")]
+        min_meters: Option<f64>,
+        #[serde(default, rename = "minCount")]
+        min_count: Option<usize>,
+    },
+    Condition {
+        condition: String,
     },
     Goql {
         selector: String,
@@ -104,7 +109,8 @@ pub(crate) enum Filter {
 }
 
 enum ParsedFilter<'a> {
-    Spatial(SpatialPredicate, &'a str),
+    Spatial(SpatialSpec, &'a str),
+    Condition(crate::overpass::Condition),
     Goql(Query),
 }
 
@@ -211,10 +217,23 @@ impl Plan {
                         predicate: name,
                         reference,
                         meters,
+                        min_meters,
+                        min_count,
                     } => Ok(ParsedFilter::Spatial(
-                        predicate(name, *meters)?,
+                        predicate(name, *meters, *min_meters, *min_count)?,
                         reference.as_str(),
                     )),
+                    Filter::Condition { condition } => {
+                        let compiled = crate::compiler::compile_condition(condition)
+                            .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        let parsed: crate::overpass::Condition =
+                            serde_json::from_value(compiled)
+                                .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        parsed
+                            .validate_one()
+                            .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        Ok(ParsedFilter::Condition(parsed))
+                    }
                     Filter::Goql { selector } => Query::parse(selector)
                         .map(ParsedFilter::Goql)
                         .map_err(|e| format!("${}: GOQL filter: {e}", set.name)),
@@ -462,8 +481,12 @@ impl Plan {
                 .transpose()?;
             let local_windows = node_windows.as_deref().unwrap_or(scan_windows);
             for filter in parsed.filters {
-                let (p, reference) = match filter {
-                    ParsedFilter::Spatial(predicate, name) => (predicate, name),
+                let (spec, reference) = match filter {
+                    ParsedFilter::Spatial(spec, name) => (spec, name),
+                    ParsedFilter::Condition(condition) => {
+                        filters.push(Matcher::Condition(condition));
+                        continue;
+                    }
                     ParsedFilter::Goql(query) => {
                         filters.push(Matcher::Goql(query));
                         continue;
@@ -475,12 +498,10 @@ impl Plan {
                     if filter_vertices > MAX_VERTICES {
                         return Err(format!("${}: reference vertex limit reached.", set.name));
                     }
-                    Matcher::Single(
-                        SpatialFilter::new(p, geometry).map_err(|e| format!("$geometry: {e}"))?,
-                    )
+                    Matcher::from_geometry(spec, geometry).map_err(|e| format!("$geometry: {e}"))?
                 } else {
                     Matcher::from_set(
-                        p,
+                        spec,
                         &stored[reference],
                         &mut bad_refs,
                         |geometry| sink.reference(geometry),

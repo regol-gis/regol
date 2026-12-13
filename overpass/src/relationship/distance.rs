@@ -73,7 +73,10 @@ fn bounds(g: &Geometry) -> Option<Box3> {
 enum Reference {
     // Avoid allocating a prepared surface for every bus stop in a large set.
     Point(Point),
-    Shape(Box<SpatialFilter>),
+    Shape {
+        max: Box<SpatialFilter>,
+        min: Option<Box<SpatialFilter>>,
+    },
 }
 
 type Entry = GeomWithData<Rectangle<[f64; 3]>, Reference>;
@@ -81,25 +84,55 @@ type Entry = GeomWithData<Rectangle<[f64; 3]>, Reference>;
 pub(crate) struct DistanceIndex {
     references: RTree<Entry>,
     threshold: Length,
+    min_threshold: Option<Length>,
+    min_count: usize,
     padding: f64,
 }
 
 impl DistanceIndex {
+    #[cfg(test)]
     pub(super) fn new(
         geometries: Vec<Geometry>,
         threshold: Length,
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
+        Self::with_options(geometries, threshold, None, 1, check)
+    }
+
+    pub(super) fn with_options(
+        geometries: Vec<Geometry>,
+        threshold: Length,
+        min_threshold: Option<Length>,
+        min_count: usize,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let min_threshold = min_threshold.filter(|m| m.get::<meter>() > 0.0);
         let mut references = Vec::with_capacity(geometries.len());
         for geometry in geometries {
             check()?;
             if let Some(envelope) = bounds(&geometry) {
                 let reference = match geometry {
                     Geometry::Point(p) => Reference::Point(p),
-                    _ => Reference::Shape(Box::new(
-                        SpatialFilter::new(SpatialPredicate::WithinDistance(threshold), &geometry)
+                    _ => {
+                        let max = Box::new(
+                            SpatialFilter::new(
+                                SpatialPredicate::WithinDistance(threshold),
+                                &geometry,
+                            )
                             .map_err(|e| e.to_string())?,
-                    )),
+                        );
+                        let min = min_threshold
+                            .map(|min_d| {
+                                SpatialFilter::new(
+                                    SpatialPredicate::WithinDistance(min_d),
+                                    &geometry,
+                                )
+                                .map(Box::new)
+                                .map_err(|e| e.to_string())
+                            })
+                            .transpose()?;
+                        Reference::Shape { max, min }
+                    }
                 };
                 references.push(Entry::new(envelope.into(), reference));
             }
@@ -109,6 +142,8 @@ impl DistanceIndex {
         Ok(Self {
             references: RTree::bulk_load(references),
             threshold,
+            min_threshold,
+            min_count: min_count.max(1),
             padding,
         })
     }
@@ -125,17 +160,37 @@ impl DistanceIndex {
         let Some(b) = bounds(candidate) else {
             return Ok(false);
         };
+        let mut hits = 0usize;
         for reference in self.nearby(b) {
-            let matched = match &reference.data {
-                Reference::Point(p) => candidate
-                    .distance(&Geometry::Point(*p))
-                    .is_some_and(|d| d <= self.threshold),
-                Reference::Shape(filter) => filter.matches_geometry(candidate)?,
-            };
-            if matched {
+            match &reference.data {
+                Reference::Point(p) => {
+                    let Some(d) = candidate.distance(&Geometry::Point(*p)) else {
+                        continue;
+                    };
+                    if let Some(min_d) = self.min_threshold
+                        && d < min_d
+                    {
+                        return Ok(false);
+                    }
+                    if d <= self.threshold {
+                        hits += 1;
+                    }
+                }
+                Reference::Shape { max, min } => {
+                    if let Some(min_filter) = min
+                        && min_filter.matches_geometry(candidate)?
+                    {
+                        return Ok(false);
+                    }
+                    if hits < self.min_count && max.matches_geometry(candidate)? {
+                        hits += 1;
+                    }
+                }
+            }
+            if self.min_threshold.is_none() && hits >= self.min_count {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(hits >= self.min_count)
     }
 }
