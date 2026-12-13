@@ -222,7 +222,11 @@ impl ClearConeIndex {
         })
     }
 
-    pub(crate) fn matches(&self, candidate: &Geometry) -> regol::Result<bool> {
+    pub(crate) fn matches(
+        &self,
+        candidate: &Geometry,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> regol::Result<bool> {
         let Some(origin) = candidate.centroid() else {
             return Ok(true);
         };
@@ -237,6 +241,7 @@ impl ClearConeIndex {
         let threshold = Length::new::<meter>(self.meters);
         let mut wedge_filter: Option<SpatialFilter> = None;
         for entry in self.references.locate_in_envelope_intersecting(search) {
+            check().map_err(std::io::Error::other)?;
             match &entry.data {
                 Geometry::Point(p) => {
                     if let Some(d) = Geometry::Point(origin).distance(&Geometry::Point(*p))
@@ -463,7 +468,11 @@ impl SideOfWayIndex {
         self.segments.size() == 0
     }
 
-    pub(crate) fn matches(&self, candidate: &Geometry) -> regol::Result<bool> {
+    pub(crate) fn matches(
+        &self,
+        candidate: &Geometry,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> regol::Result<bool> {
         let Some(p) = candidate.centroid() else {
             return Ok(false);
         };
@@ -472,6 +481,7 @@ impl SideOfWayIndex {
         let gp = Geometry::Point(p);
         let mut best: Option<(f64, (Point, Point))> = None;
         for entry in self.segments.locate_in_envelope_intersecting(search) {
+            check().map_err(std::io::Error::other)?;
             let (a, b) = entry.data;
             let seg = Geometry::LineString(vec![a, b]);
             if let Some(d) = gp.distance(&seg)
@@ -606,10 +616,15 @@ mod tests {
         .unwrap();
         let right_pt = Geometry::Point(pt(0.000027, 0.000022));
         let left_pt = Geometry::Point(pt(-0.000027, 0.000022));
-        assert!(right_idx.matches(&right_pt).unwrap());
-        assert!(!right_idx.matches(&left_pt).unwrap());
-        assert!(left_idx.matches(&left_pt).unwrap());
-        assert!(!left_idx.matches(&right_pt).unwrap());
+        assert!(right_idx.matches(&right_pt, &|| Ok(())).unwrap());
+        assert!(!right_idx.matches(&left_pt, &|| Ok(())).unwrap());
+        assert!(left_idx.matches(&left_pt, &|| Ok(())).unwrap());
+        assert!(!left_idx.matches(&right_pt, &|| Ok(())).unwrap());
+        assert!(
+            right_idx
+                .matches(&right_pt, &|| Err("cancelled".into()))
+                .is_err()
+        );
 
         // Long high-latitude great-circle segment whose midpoint bulges north of the chord AABB.
         let long_arc = Geometry::LineString(vec![pt(-10.0, 60.0), pt(10.0, 60.0)]);
@@ -632,9 +647,9 @@ mod tests {
             &|| Ok(()),
         )
         .unwrap();
-        assert!(left_arc.matches(&north_of_mid).unwrap());
-        assert!(!left_arc.matches(&south_of_mid).unwrap());
-        assert!(right_arc.matches(&south_of_mid).unwrap());
-        assert!(!right_arc.matches(&north_of_mid).unwrap());
+        assert!(left_arc.matches(&north_of_mid, &|| Ok(())).unwrap());
+        assert!(!left_arc.matches(&south_of_mid, &|| Ok(())).unwrap());
+        assert!(right_arc.matches(&south_of_mid, &|| Ok(())).unwrap());
+        assert!(!right_arc.matches(&north_of_mid, &|| Ok(())).unwrap());
     }
 }

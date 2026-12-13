@@ -44,6 +44,6 @@ pub use links::{FeatureLinks, ParentWays, WayNode, WayNodes};
 pub use parallel::{QueryExecutor, QueryResults};
 pub use query::{Predicate, PreparedQuery, Query, QueryIter, Selector, Types};
 pub use spatial::{Bounds, Features, Point};
-pub use spatial_filter::{SpatialFilter, SpatialPredicate};
+pub use spatial_filter::{PreparedGeometry, SpatialFilter, SpatialPredicate};
 #[cfg(feature = "way-checkpoints")]
 pub use way_checkpoints::{OriginalWayNodeIds, WayCheckpointIndex};

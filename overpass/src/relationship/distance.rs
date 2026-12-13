@@ -166,7 +166,11 @@ impl DistanceIndex {
         self.references.locate_in_envelope_intersecting(search)
     }
 
-    pub(super) fn matches(&self, candidate: &Geometry) -> regol::Result<bool> {
+    pub(super) fn matches(
+        &self,
+        candidate: &Geometry,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> regol::Result<bool> {
         let Some(b) = bounds(candidate) else {
             return Ok(false);
         };
@@ -194,6 +198,7 @@ impl DistanceIndex {
         };
         let mut hits = 0usize;
         for reference in self.references.locate_in_envelope_intersecting(search) {
+            check().map_err(std::io::Error::other)?;
             let bearing_ok = |target: Option<Point>| -> bool {
                 match (origin, self.bearing) {
                     (Some(c), Some([lo, hi])) => target

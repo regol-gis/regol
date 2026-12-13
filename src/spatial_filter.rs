@@ -62,6 +62,25 @@ pub struct SpatialFilter {
     operand: Operand,
 }
 
+/// A validated topological candidate geometry reusable across multiple
+/// [`SpatialFilter`] tests sharing the same predicate family.
+pub struct PreparedGeometry {
+    strict: bool,
+    geometry: Option<geo::Geometry>,
+}
+
+impl PreparedGeometry {
+    /// Prepare a candidate geometry once for repeated topological tests under `predicate`.
+    pub fn new(predicate: SpatialPredicate, candidate: &Geometry) -> Result<Self> {
+        let strict = !matches!(
+            predicate,
+            SpatialPredicate::Intersects | SpatialPredicate::Disjoint
+        );
+        let geometry = prepare_topology(predicate, candidate)?;
+        Ok(Self { strict, geometry })
+    }
+}
+
 enum Operand {
     Empty,
     Topology {
@@ -215,6 +234,38 @@ impl SpatialFilter {
             Operand::Distance { surface, meters } => Ok(Surface::new(candidate)
                 .distance_meters(surface)
                 .is_some_and(|distance| distance <= *meters)),
+        }
+    }
+
+    /// Test a pre-validated candidate geometry against this topological filter.
+    ///
+    /// Avoids repeating ring and polygon validation when testing one candidate
+    /// against many reference filters in a spatial index.
+    pub fn matches_prepared(&self, candidate: &PreparedGeometry) -> Result<bool> {
+        match &self.operand {
+            Operand::Empty => Ok(self.predicate == SpatialPredicate::Disjoint),
+            Operand::Topology {
+                geometry, prepared, ..
+            } => {
+                let needs_strict = !matches!(
+                    self.predicate,
+                    SpatialPredicate::Intersects | SpatialPredicate::Disjoint
+                );
+                if needs_strict && !candidate.strict {
+                    return Err(Error::Geometry(
+                        "candidate geometry was not validated for strict topological predicates",
+                    ));
+                }
+                match &candidate.geometry {
+                    Some(candidate) => {
+                        topology_matches(self.predicate, candidate, geometry, prepared.as_deref())
+                    }
+                    None => Ok(self.predicate == SpatialPredicate::Disjoint),
+                }
+            }
+            Operand::Distance { .. } => Err(Error::Geometry(
+                "distance filters do not accept topological prepared candidates",
+            )),
         }
     }
 

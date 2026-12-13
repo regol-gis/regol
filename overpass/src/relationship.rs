@@ -5,7 +5,8 @@ use directional::{ClearConeIndex, RelativeBearingIndex, Side, SideOfWayIndex};
 use distance::DistanceIndex;
 use regol::units::{Length, length::meter};
 use regol::{
-    Bounds, Feature, FeatureId, Geometry, SpatialFilter, SpatialPredicate, source::Source,
+    Bounds, Feature, FeatureId, Geometry, PreparedGeometry, SpatialFilter, SpatialPredicate,
+    source::Source,
 };
 use rstar::{
     AABB, RTree,
@@ -46,6 +47,7 @@ pub(crate) enum Matcher {
     Overpass(crate::overpass::SpatialMatcher),
     Any {
         filters: RTree<IndexedFilter>,
+        predicate: SpatialPredicate,
         disjoint: bool,
         min_count: usize,
     },
@@ -382,6 +384,7 @@ impl Matcher {
                 }
                 Ok(Self::Any {
                     filters: RTree::bulk_load(filters),
+                    predicate: indexed,
                     disjoint,
                     min_count: spec.min_count,
                 })
@@ -400,10 +403,10 @@ impl Matcher {
             Self::Goql(query) => query.matches(feature),
             Self::Condition(condition) => condition.matches(feature, geometry),
             Self::Bounds(bounds) => Ok(bounds.intersects(feature.bounds()?)),
-            Self::Distance(index) => index.matches(assembled(feature, geometry)?),
-            Self::ClearCone(index) => index.matches(assembled(feature, geometry)?),
+            Self::Distance(index) => index.matches(assembled(feature, geometry)?, check),
+            Self::ClearCone(index) => index.matches(assembled(feature, geometry)?, check),
             Self::RelativeBearing(index) => index.matches(assembled(feature, geometry)?),
-            Self::SideOfWay(index) => index.matches(assembled(feature, geometry)?),
+            Self::SideOfWay(index) => index.matches(assembled(feature, geometry)?, check),
             Self::Overpass(filter) => filter.matches(feature, check),
             Self::Single(filter) => {
                 if let Some(b) = filter.candidate_bounds()
@@ -427,18 +430,26 @@ impl Matcher {
             }
             Self::Any {
                 filters,
+                predicate,
                 disjoint,
                 min_count,
             } => {
                 let (min, max) = corners(feature.bounds()?);
                 let mut hits = 0usize;
+                let mut prepared: Option<PreparedGeometry> = None;
                 for reference in
                     filters.locate_in_envelope_intersecting(AABB::from_corners(min, max))
                 {
-                    if reference
-                        .data
-                        .matches_geometry(assembled(feature, geometry)?)?
-                    {
+                    check().map_err(std::io::Error::other)?;
+                    let candidate = match &prepared {
+                        Some(p) => p,
+                        None => {
+                            let p =
+                                PreparedGeometry::new(*predicate, assembled(feature, geometry)?)?;
+                            prepared.insert(p)
+                        }
+                    };
+                    if reference.data.matches_prepared(candidate)? {
                         if *disjoint {
                             return Ok(false);
                         }
