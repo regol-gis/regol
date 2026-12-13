@@ -133,7 +133,7 @@ struct Set<'text> {
 #[serde(untagged)]
 enum Action<'text> {
     Selection {
-        overpass: Selection<'text>,
+        overpass: Box<Selection<'text>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         membership: Option<Membership<'text>>,
         #[serde(skip_serializing_if = "Vec::is_empty")]

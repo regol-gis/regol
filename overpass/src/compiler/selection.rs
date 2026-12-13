@@ -26,6 +26,8 @@ pub(super) struct Selection<'text> {
     area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     around: Option<AroundSelection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arounds: Vec<AroundSelection>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +64,8 @@ struct AroundSelection {
     meters: f64,
     #[serde(rename = "minMeters", skip_serializing_if = "Option::is_none")]
     min_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearing: Option<[f64; 2]>,
     #[serde(flatten)]
     target: AroundTarget,
 }
@@ -72,6 +76,12 @@ enum AroundTarget {
     Reference { reference: String },
     Point { point: [f64; 2] },
     Polyline { polyline: Vec<[f64; 2]> },
+}
+
+struct AroundPositions {
+    target: AroundTarget,
+    windows: Option<Vec<Window>>,
+    bearing: Option<[f64; 2]>,
 }
 
 struct Around {
@@ -105,7 +115,7 @@ impl<'text> Parser<'text, '_> {
         let mut input_names = HashSet::new();
         let mut tags = Vec::new();
         let mut boxes = None;
-        let mut around = None;
+        let mut arounds = Vec::new();
         let mut membership = None;
         let mut area = None;
         let mut polygon = None;
@@ -134,13 +144,7 @@ impl<'text> Parser<'text, '_> {
                     }
                     "around" => {
                         self.tokens.expect("around")?;
-                        if around.is_some() {
-                            return Err(diagnostic(
-                                line,
-                                "Only one around filter per selection is supported.",
-                            ));
-                        }
-                        around = Some(self.around(line)?);
+                        arounds.push(self.around(line)?);
                     }
                     "poly" => {
                         self.tokens.expect("poly")?;
@@ -192,7 +196,7 @@ impl<'text> Parser<'text, '_> {
                 || membership.is_some()
                 || boxes.is_some()
                 || self.global_box.is_some()
-                || around.is_some()
+                || !arounds.is_empty()
                 || area.is_some()
                 || polygon.is_some()
             {
@@ -215,7 +219,7 @@ impl<'text> Parser<'text, '_> {
             && inputs.is_empty()
             && tags.is_empty()
             && conditions.is_empty()
-            && around.is_none()
+            && arounds.is_empty()
             && area.is_none()
             && polygon.is_none()
             && kind != "nwr";
@@ -225,7 +229,7 @@ impl<'text> Parser<'text, '_> {
         if boxes.is_none()
             && inputs.is_empty()
             && membership.is_none()
-            && around.is_none()
+            && arounds.is_empty()
             && area.is_none()
             && polygon.is_none()
             && named_area.is_none()
@@ -241,7 +245,7 @@ impl<'text> Parser<'text, '_> {
             None => (None, None),
         };
         let hints = boxes.or(polygon_boxes).or_else(|| {
-            let around = around.as_ref()?;
+            let around = arounds.iter().find(|a| a.windows.is_some())?;
             let windows = around.windows.as_ref()?;
             Some(windows::expanded(windows, around.selection.meters))
         });
@@ -261,6 +265,13 @@ impl<'text> Parser<'text, '_> {
             .map(|input| input.name.clone())
             .collect();
         let only_nodes = kind == "node" || inputs.iter().any(|input| input.only_nodes);
+        let mut around_selections: Vec<AroundSelection> =
+            arounds.into_iter().map(|around| around.selection).collect();
+        let (around, extra_arounds) = if around_selections.len() == 1 {
+            (around_selections.pop(), Vec::new())
+        } else {
+            (None, around_selections)
+        };
         let selection = Selection {
             kind: match kind {
                 "area" => "wr",
@@ -274,12 +285,13 @@ impl<'text> Parser<'text, '_> {
             bbox,
             polygon,
             area,
-            around: around.map(|around| around.selection),
+            around,
+            arounds: extra_arounds,
         };
         let binding = self.save(
             source,
             Action::Selection {
-                overpass: selection,
+                overpass: Box::new(selection),
                 membership,
                 intersect,
             },
@@ -367,11 +379,30 @@ impl<'text> Parser<'text, '_> {
         } else {
             (None, first)
         };
+        let mut bearing = None;
         let (target, windows) = if self.tokens.take(",") {
-            if reference.is_some() {
-                return Err(self.tokens.error("Choose a reference set or coordinates."));
+            if self.tokens.peek() == "bearing" {
+                bearing = Some(self.bearing_range()?);
+                let input = self.element_set(reference.unwrap_or("_"), line)?;
+                let windows = if input.only_nodes {
+                    input.windows.clone()
+                } else {
+                    None
+                };
+                (
+                    AroundTarget::Reference {
+                        reference: input.name.clone(),
+                    },
+                    windows,
+                )
+            } else {
+                if reference.is_some() {
+                    return Err(self.tokens.error("Choose a reference set or coordinates."));
+                }
+                let parsed = self.around_positions()?;
+                bearing = parsed.bearing;
+                (parsed.target, parsed.windows)
             }
-            self.around_positions()?
         } else {
             let input = self.element_set(reference.unwrap_or("_"), line)?;
             let windows = if input.only_nodes {
@@ -390,14 +421,30 @@ impl<'text> Parser<'text, '_> {
             selection: AroundSelection {
                 meters,
                 min_meters,
+                bearing,
                 target,
             },
             windows,
         })
     }
 
-    fn around_positions(&mut self) -> Result<(AroundTarget, Option<Vec<Window>>)> {
+    fn bearing_range(&mut self) -> Result<[f64; 2]> {
+        self.tokens.expect("bearing")?;
+        self.tokens.expect(":")?;
+        let lo = self.tokens.number()?;
+        self.tokens.expect("..")?;
+        let hi = self.tokens.number()?;
+        if !(0.0..=360.0).contains(&lo) || !(0.0..=360.0).contains(&hi) {
+            return Err(self
+                .tokens
+                .error("Bearing angles must be in degrees between 0 and 360."));
+        }
+        Ok([lo, hi])
+    }
+
+    fn around_positions(&mut self) -> Result<AroundPositions> {
         let mut positions = Vec::new();
+        let mut bearing = None;
         loop {
             if positions.len() == 10_000 {
                 return Err(self
@@ -414,21 +461,27 @@ impl<'text> Parser<'text, '_> {
             if !self.tokens.take(",") {
                 break;
             }
+            if self.tokens.peek() == "bearing" {
+                bearing = Some(self.bearing_range()?);
+                break;
+            }
         }
         if let [[lon, lat]] = positions.as_slice() {
             let point = [*lon, *lat];
-            Ok((
-                AroundTarget::Point { point },
-                Some(vec![[*lon, *lat, *lon, *lat]]),
-            ))
+            Ok(AroundPositions {
+                target: AroundTarget::Point { point },
+                windows: Some(vec![[*lon, *lat, *lon, *lat]]),
+                bearing,
+            })
         } else {
             // The executor follows the full great-circle arcs.
-            Ok((
-                AroundTarget::Polyline {
+            Ok(AroundPositions {
+                target: AroundTarget::Polyline {
                     polyline: positions,
                 },
-                None,
-            ))
+                windows: None,
+                bearing,
+            })
         }
     }
 }

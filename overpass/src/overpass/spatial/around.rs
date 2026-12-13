@@ -69,6 +69,8 @@ enum Reference {
 pub(crate) struct Around {
     meters: f64,
     min_meters: Option<f64>,
+    bearing: Option<[f64; 2]>,
+    coalesce: bool,
     reference: Reference,
 }
 
@@ -76,23 +78,33 @@ impl Around {
     fn new(
         meters: f64,
         min_meters: Option<f64>,
+        coalesce: bool,
         segments: impl IntoIterator<Item = Segment>,
     ) -> Self {
         Self {
             meters,
             min_meters: min_meters.filter(|&m| m > 0.0),
+            bearing: None,
+            coalesce,
             reference: Reference::Projected(segment_index(meters, segments, Segment::endpoints)),
         }
     }
 
+    pub(in crate::overpass) fn with_bearing(mut self, bearing: Option<[f64; 2]>) -> Self {
+        self.bearing = bearing;
+        self
+    }
+
     pub(in crate::overpass) fn point(meters: f64, min_meters: Option<f64>, point: LonLat) -> Self {
         if let Some(p) = project_grid_point(point) {
-            return Self::new(meters, min_meters, [Segment(p, p)]);
+            return Self::new(meters, min_meters, false, [Segment(p, p)]);
         }
         // Candidate arcs can reach latitudes beyond the Mercator grid.
         Self {
             meters,
             min_meters: min_meters.filter(|&m| m > 0.0),
+            bearing: None,
+            coalesce: false,
             reference: Reference::PolarPoint(geographic_vector(point)),
         }
     }
@@ -121,7 +133,7 @@ impl Around {
             let segments = positions
                 .windows(2)
                 .map(|pair| Segment(pair[0].0.unwrap(), pair[1].0.unwrap()));
-            let around = Self::new(meters, min_meters, segments);
+            let around = Self::new(meters, min_meters, false, segments);
             check()?;
             return Ok(around);
         }
@@ -136,6 +148,8 @@ impl Around {
         Ok(Self {
             meters,
             min_meters: min_meters.filter(|&m| m > 0.0),
+            bearing: None,
+            coalesce: false,
             reference: Reference::Geographic(index),
         })
     }
@@ -175,7 +189,7 @@ impl Around {
             }
         }
         drop(unique);
-        Ok(Self::new(meters, min_meters, segments))
+        Ok(Self::new(meters, min_meters, true, segments))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -191,13 +205,28 @@ impl Around {
         feature: Feature<'_, S>,
         check: &impl Fn() -> Result<(), String>,
     ) -> regol::Result<bool> {
+        let bearing_origin = if self.bearing.is_some() {
+            let b = feature.bounds()?;
+            Some(Point {
+                x: b.min.x.midpoint(b.max.x),
+                y: b.min.y.midpoint(b.max.y),
+            })
+        } else {
+            None
+        };
         let mut check_periodically = periodic_check(check);
         let mut within_max = false;
         let flow = visit_paths(feature, |shape| {
             visit_segments(shape, |segment| {
                 check_periodically()?;
                 let [start, end] = segment.endpoints();
-                let mut observe = |dist_m: f64| -> ControlFlow<bool> {
+                let mut observe = |dist_m: f64, ref_vec: Option<[f64; 3]>| -> ControlFlow<bool> {
+                    if let (Some([lo, hi]), Some(origin), Some(rv)) =
+                        (self.bearing, bearing_origin, ref_vec)
+                        && !vector_bearing_in_range(vector(origin), rv, lo, hi)
+                    {
+                        return ControlFlow::Continue(());
+                    }
                     if let Some(min_m) = self.min_meters {
                         if dist_m < min_m {
                             return ControlFlow::Break(false);
@@ -216,7 +245,7 @@ impl Around {
                     Reference::PolarPoint(center) => {
                         let arc = Arc::new(start, end);
                         let dist_m = arc.distance_to_point(*center, 0.0) * EARTH_RADIUS;
-                        if let ControlFlow::Break(result) = observe(dist_m) {
+                        if let ControlFlow::Break(result) = observe(dist_m, Some(*center)) {
                             return Ok(ControlFlow::Break(result));
                         }
                     }
@@ -228,9 +257,16 @@ impl Around {
                             if let Some(d) = candidate
                                 .get_or_insert_with(|| segment.geometry())
                                 .distance(&item.data.geometry())
-                                && let ControlFlow::Break(result) = observe(d.get::<meter>())
                             {
-                                return Ok(ControlFlow::Break(result));
+                                let ref_vec = self.bearing.map(|_| {
+                                    let [a, b] = item.data.endpoints();
+                                    normalized([a[0] + b[0], a[1] + b[1], a[2] + b[2]]).unwrap_or(a)
+                                });
+                                if let ControlFlow::Break(result) =
+                                    observe(d.get::<meter>(), ref_vec)
+                                {
+                                    return Ok(ControlFlow::Break(result));
+                                }
                             }
                         }
                     }
@@ -247,7 +283,11 @@ impl Around {
                             } else {
                                 distance * EARTH_RADIUS
                             };
-                            if let ControlFlow::Break(result) = observe(dist_m) {
+                            let ref_vec = self.bearing.map(|_| {
+                                let [a, b] = item.data.endpoints();
+                                normalized([a[0] + b[0], a[1] + b[1], a[2] + b[2]]).unwrap_or(a)
+                            });
+                            if let ControlFlow::Break(result) = observe(dist_m, ref_vec) {
                                 return Ok(ControlFlow::Break(result));
                             }
                         }
@@ -271,8 +311,19 @@ impl Around {
             return Ok(vec![Bounds::WORLD]);
         }
         let mut windows = BTreeMap::new();
-        let mut add =
-            |[start, end]: [[f64; 3]; 2]| add_arc_windows(start, end, radians, &mut windows, check);
+        let mut cell_degrees = CELL_DEGREES;
+        let coalesce = self.coalesce;
+        let mut add = |[start, end]: [[f64; 3]; 2]| {
+            add_arc_windows(
+                start,
+                end,
+                radians,
+                &mut windows,
+                &mut cell_degrees,
+                coalesce,
+                check,
+            )
+        };
         match &self.reference {
             Reference::Projected(index) => {
                 for item in index {
@@ -285,6 +336,9 @@ impl Around {
                 }
             }
             Reference::PolarPoint(center) => add([*center, *center])?,
+        }
+        if cell_degrees >= 90.0 {
+            return Ok(vec![Bounds::WORLD]);
         }
         windows.into_values().map(geometry::project_box).collect()
     }
@@ -521,9 +575,14 @@ fn add_arc_windows(
     end: [f64; 3],
     radius: f64,
     windows: &mut Windows,
+    cell_degrees: &mut f64,
+    coalesce: bool,
     check: &impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     check()?;
+    if *cell_degrees >= 90.0 {
+        return Ok(());
+    }
     let Some(cap) = Cap::for_arc(start, end) else {
         return Err(
             "An around reference contains an antipodal segment. Add a bounding box.".into(),
@@ -531,9 +590,25 @@ fn add_arc_windows(
     };
     // Subdivide long edges for scan planning only. Keep testing the original
     // arc so draw resolution and GOL quantization cannot change the match.
-    if cap.radians > (CELL_DEGREES / 4.0).to_radians().max(radius) {
-        add_arc_windows(start, cap.center, radius, windows, check)?;
-        return add_arc_windows(cap.center, end, radius, windows, check);
+    if cap.radians > (*cell_degrees / 4.0).to_radians().max(radius) {
+        add_arc_windows(
+            start,
+            cap.center,
+            radius,
+            windows,
+            cell_degrees,
+            coalesce,
+            check,
+        )?;
+        return add_arc_windows(
+            cap.center,
+            end,
+            radius,
+            windows,
+            cell_degrees,
+            coalesce,
+            check,
+        );
     }
     let [x, y, z] = cap.center;
     let lon = y.atan2(x);
@@ -542,7 +617,7 @@ fn add_arc_windows(
     let south = (lat - angle).max(-FRAC_PI_2);
     let north = (lat + angle).min(FRAC_PI_2);
     if south <= -FRAC_PI_2 || north >= FRAC_PI_2 {
-        add_window(windows, [-PI, south, PI, north]);
+        add_window(windows, [-PI, south, PI, north], *cell_degrees);
     } else {
         // The two extreme projected X cells coincide on the sphere, just
         // inside the eastern seam. Cover the alias even for radius zero.
@@ -550,25 +625,52 @@ fn add_arc_windows(
         let west = lon - dx;
         let east = lon + dx;
         if west < -PI {
-            add_window(windows, [west + TAU, south, PI, north]);
-            add_window(windows, [-PI, south, east, north]);
+            add_window(windows, [west + TAU, south, PI, north], *cell_degrees);
+            add_window(windows, [-PI, south, east, north], *cell_degrees);
         } else if east > PI {
-            add_window(windows, [west, south, PI, north]);
-            add_window(windows, [-PI, south, east - TAU, north]);
+            add_window(windows, [west, south, PI, north], *cell_degrees);
+            add_window(windows, [-PI, south, east - TAU, north], *cell_degrees);
         } else {
-            add_window(windows, [west, south, east, north]);
+            add_window(windows, [west, south, east, north], *cell_degrees);
         }
     }
     if windows.len() > MAX_SEARCH_WINDOWS {
-        return Err("Around references cover too many search windows. Add a bounding box.".into());
+        if !coalesce {
+            return Err(
+                "Around references cover too many search windows. Add a bounding box.".into(),
+            );
+        }
+        while windows.len() > MAX_SEARCH_WINDOWS && *cell_degrees < 90.0 {
+            *cell_degrees *= 2.0;
+            coalesce_windows(windows, *cell_degrees);
+        }
     }
     Ok(())
 }
 
-fn add_window(windows: &mut Windows, coords: [f64; 4]) {
+fn coalesce_windows(windows: &mut Windows, cell_degrees: f64) {
+    let old = std::mem::take(windows);
+    for [w, s, e, n] in old.into_values() {
+        let col = ((w + e) / (2.0 * cell_degrees)).floor() as i32;
+        let row = ((s + n) / (2.0 * cell_degrees)).floor() as i32;
+        windows
+            .entry((col, row))
+            .and_modify(|window| {
+                *window = [
+                    w.min(window[0]),
+                    s.min(window[1]),
+                    e.max(window[2]),
+                    n.max(window[3]),
+                ];
+            })
+            .or_insert([w, s, e, n]);
+    }
+}
+
+fn add_window(windows: &mut Windows, coords: [f64; 4], cell_degrees: f64) {
     let [w, s, e, n] = coords.map(f64::to_degrees);
-    let col = ((w + e) / (2.0 * CELL_DEGREES)).floor() as i32;
-    let row = ((s + n) / (2.0 * CELL_DEGREES)).floor() as i32;
+    let col = ((w + e) / (2.0 * cell_degrees)).floor() as i32;
+    let row = ((s + n) / (2.0 * cell_degrees)).floor() as i32;
     windows
         .entry((col, row))
         .and_modify(|window| {
@@ -580,6 +682,27 @@ fn add_window(windows: &mut Windows, coords: [f64; 4]) {
             ];
         })
         .or_insert([w, s, e, n]);
+}
+
+fn vector_bearing_in_range(from: [f64; 3], to: [f64; 3], lo: f64, hi: f64) -> bool {
+    let lon1 = from[1].atan2(from[0]);
+    let lat1 = from[2].atan2(from[0].hypot(from[1]));
+    let lon2 = to[1].atan2(to[0]);
+    let lat2 = to[2].atan2(to[0].hypot(to[1]));
+    let dlon = lon2 - lon1;
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    if x == 0.0 && y == 0.0 {
+        return false;
+    }
+    let az = y.atan2(x).to_degrees().rem_euclid(360.0);
+    let lo = lo.rem_euclid(360.0);
+    let hi = hi.rem_euclid(360.0);
+    if lo <= hi {
+        az >= lo && az <= hi
+    } else {
+        az >= lo || az <= hi
+    }
 }
 
 #[cfg(test)]

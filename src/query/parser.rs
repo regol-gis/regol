@@ -142,23 +142,33 @@ impl Parser<'_> {
             if bits == 0 {
                 return Err(self.error("expected feature type: n, w, a, r or *"));
             }
-            if selectors.len() >= 256 {
-                return Err(self.error("query exceeds 256 selectors"));
-            }
-            let mut selector = Selector::new(Types(bits));
+            let mut branch_selectors = vec![Selector::new(Types(bits))];
             while self.eat('[') {
-                self.predicates += 1;
-                if self.predicates > 1024 {
-                    return Err(self.error("query exceeds 1024 predicates"));
-                }
                 let negated = self.eat('!');
-                let key = self.token()?;
+                let mut keys = vec![self.token()?];
+                while self.eat('|') {
+                    keys.push(self.token()?);
+                }
                 if self.eat(']') {
-                    selector.predicates.push(if negated {
-                        Predicate::falsy(key)
+                    if negated {
+                        // De Morgan: ![k1|k2] means (!k1 AND !k2).
+                        for key in keys {
+                            self.predicates += 1;
+                            if self.predicates > 1024 {
+                                return Err(self.error("query exceeds 1024 predicates"));
+                            }
+                            for sel in &mut branch_selectors {
+                                sel.predicates.push(Predicate::falsy(key.clone()));
+                            }
+                        }
                     } else {
-                        Predicate::truthy(key)
-                    });
+                        self.expand_or_keys(
+                            &mut branch_selectors,
+                            selectors.len(),
+                            keys,
+                            Test::Truth(true),
+                        )?;
+                    }
                     continue;
                 }
                 if negated {
@@ -170,16 +180,20 @@ impl Parser<'_> {
                     self.pop();
                 }
                 let operator = &self.text[start..self.p];
-                let test = match operator {
+                let (test, is_negated) = match operator {
                     "=" | "!=" => {
                         let mut values = vec![self.literal()?];
                         while self.eat(',') {
                             values.push(self.literal()?);
                         }
-                        Test::Equal {
-                            values,
-                            negate: operator == "!=",
-                        }
+                        let neg = operator == "!=";
+                        (
+                            Test::Equal {
+                                values,
+                                negate: neg,
+                            },
+                            neg,
+                        )
                     }
                     "<" | "<=" | ">" | ">=" => {
                         let value: f64 = self
@@ -195,7 +209,7 @@ impl Parser<'_> {
                             ">" => OrderingOp::Greater,
                             _ => OrderingOp::GreaterEqual,
                         };
-                        Test::Numeric { op, value }
+                        (Test::Numeric { op, value }, false)
                     }
                     "~" | "!~" => {
                         self.regexes += 1;
@@ -213,19 +227,71 @@ impl Parser<'_> {
                                     "unsupported or invalid regular expression: {e}"
                                 ))
                             })?;
-                        Test::Regex {
-                            pattern,
-                            negate: operator == "!~",
+                        let neg = operator == "!~";
+                        (
+                            Test::Regex {
+                                pattern,
+                                negate: neg,
+                            },
+                            neg,
+                        )
+                    }
+                    "~=" | "!~=" => {
+                        self.regexes += 1;
+                        if self.regexes > 32 {
+                            return Err(self.error("query exceeds 32 regular expressions"));
                         }
+                        let mut parts = vec![regex::escape(&self.token()?)];
+                        while self.eat(',') {
+                            parts.push(regex::escape(&self.token()?));
+                        }
+                        let expr = parts.join("|");
+                        let pattern = RegexBuilder::new(&expr)
+                            .case_insensitive(true)
+                            .size_limit(262144)
+                            .dfa_size_limit(262144)
+                            .nest_limit(64)
+                            .build()
+                            .map_err(|e| {
+                                self.error(format!(
+                                    "unsupported or invalid regular expression: {e}"
+                                ))
+                            })?;
+                        let neg = operator == "!~=";
+                        (
+                            Test::Regex {
+                                pattern,
+                                negate: neg,
+                            },
+                            neg,
+                        )
                     }
                     _ => return Err(self.error("unsupported comparison operator")),
                 };
                 if !self.eat(']') {
                     return Err(self.error("expected ]"));
                 }
-                selector.predicates.push(Predicate { key, test });
+                if is_negated {
+                    for key in keys {
+                        self.predicates += 1;
+                        if self.predicates > 1024 {
+                            return Err(self.error("query exceeds 1024 predicates"));
+                        }
+                        for sel in &mut branch_selectors {
+                            sel.predicates.push(Predicate {
+                                key: key.clone(),
+                                test: test.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    self.expand_or_keys(&mut branch_selectors, selectors.len(), keys, test)?;
+                }
             }
-            selectors.push(selector);
+            if selectors.len() + branch_selectors.len() > 256 {
+                return Err(self.error("query exceeds 256 selectors"));
+            }
+            selectors.extend(branch_selectors);
             if !self.eat(',') {
                 break;
             }
@@ -235,5 +301,49 @@ impl Parser<'_> {
             return Err(self.error("unexpected trailing input"));
         }
         Ok(Query::from_selectors(selectors))
+    }
+
+    fn expand_or_keys(
+        &mut self,
+        branch_selectors: &mut Vec<Selector>,
+        existing: usize,
+        keys: Vec<String>,
+        test: Test,
+    ) -> Result<()> {
+        if keys.len() == 1 {
+            self.predicates += 1;
+            if self.predicates > 1024 {
+                return Err(self.error("query exceeds 1024 predicates"));
+            }
+            let key = keys.into_iter().next().unwrap();
+            for sel in branch_selectors {
+                sel.predicates.push(Predicate {
+                    key: key.clone(),
+                    test: test.clone(),
+                });
+            }
+            return Ok(());
+        }
+        let total = existing + branch_selectors.len().saturating_mul(keys.len());
+        if total > 256 {
+            return Err(self.error("query exceeds 256 selectors"));
+        }
+        self.predicates += keys.len();
+        if self.predicates > 1024 {
+            return Err(self.error("query exceeds 1024 predicates"));
+        }
+        let mut expanded = Vec::with_capacity(branch_selectors.len() * keys.len());
+        for sel in branch_selectors.drain(..) {
+            for key in &keys {
+                let mut cloned = sel.clone();
+                cloned.predicates.push(Predicate {
+                    key: key.clone(),
+                    test: test.clone(),
+                });
+                expanded.push(cloned);
+            }
+        }
+        *branch_selectors = expanded;
+        Ok(())
     }
 }
