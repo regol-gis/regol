@@ -1,5 +1,8 @@
 name: Fuzz
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
@@ -7,7 +10,7 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -16,7 +19,17 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           cargo +nightly install cargo-fuzz --locked
-          mkdir -p fuzz/corpus/read_gol
+          mkdir -p fuzz/corpus/read_gol fuzz/corpus/overpass_ql
           cp tests/fixtures/*.gol fuzz/corpus/read_gol/
+          python3 -c '
+          import json, pathlib
+          out = pathlib.Path("fuzz/corpus/overpass_ql")
+          for i, line in enumerate(pathlib.Path("overpass/tests/compiler-cases.jsonl").read_text().splitlines()):
+              if line.strip():
+                  (out / f"case_{i:03d}.ql").write_text(json.loads(line)["text"])
+          '
           cargo +nightly fuzz run read_gol -- -max_total_time=60 -rss_limit_mb=1024 -max_len=262144
-          cargo +nightly fuzz run query -- -max_total_time=30 -max_len=4096
+          cargo +nightly fuzz run query -- -dict=fuzz/dictionaries/goql.dict -max_total_time=60 -max_len=4096
+          cargo +nightly fuzz run overpass_ql -- -dict=fuzz/dictionaries/overpass_ql.dict -max_total_time=120 -rss_limit_mb=2048 -max_len=4096
+          cargo +nightly fuzz run overpass_plan -- -max_total_time=120 -rss_limit_mb=2048 -max_len=2048
+          cargo +nightly fuzz run spatial_differential -- -max_total_time=120 -rss_limit_mb=2048 -max_len=256
