@@ -14,6 +14,8 @@ use super::{
 pub(super) struct Selection<'text> {
     kind: &'text str,
     tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ids: Option<Vec<u64>>,
     #[serde(rename = "namedArea", skip_serializing_if = "Option::is_none")]
     named_area: Option<NamedArea>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -114,6 +116,7 @@ impl<'text> Parser<'text, '_> {
         let mut inputs = Vec::new();
         let mut input_names = HashSet::new();
         let mut tags = Vec::new();
+        let mut ids = None;
         let mut boxes = None;
         let mut arounds = Vec::new();
         let mut membership = None;
@@ -141,6 +144,30 @@ impl<'text> Parser<'text, '_> {
                             ));
                         }
                         membership = Some(self.membership(kind, direction, line)?);
+                    }
+                    "id" => {
+                        self.tokens.expect("id")?;
+                        self.tokens.expect(":")?;
+                        if ids.is_some() {
+                            return Err(diagnostic(line, "Use one id filter per selection."));
+                        }
+                        let mut values = Vec::new();
+                        loop {
+                            let raw = self.tokens.peek();
+                            let id = raw
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|&id| id > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+                                .ok_or_else(|| {
+                                    self.tokens.error("Expected a positive unsigned 64-bit id.")
+                                })?;
+                            self.tokens.take(raw);
+                            values.push(id);
+                            if !self.tokens.take(",") {
+                                break;
+                            }
+                        }
+                        ids = Some(values);
                     }
                     "around" => {
                         self.tokens.expect("around")?;
@@ -192,7 +219,8 @@ impl<'text> Parser<'text, '_> {
                 .iter()
                 .find(|tag| tag.key == "name" && tag.op == "eq")
                 .and_then(|tag| tag.value.clone());
-            if !inputs.is_empty()
+            if ids.is_some()
+                || !inputs.is_empty()
                 || membership.is_some()
                 || boxes.is_some()
                 || self.global_box.is_some()
@@ -218,6 +246,7 @@ impl<'text> Parser<'text, '_> {
         let standalone_membership = membership.is_some()
             && inputs.is_empty()
             && tags.is_empty()
+            && ids.is_none()
             && conditions.is_empty()
             && arounds.is_empty()
             && area.is_none()
@@ -280,6 +309,7 @@ impl<'text> Parser<'text, '_> {
             },
             named_area,
             tags,
+            ids,
             conditions,
             windows: hints.unwrap_or_default(),
             bbox,
