@@ -4,6 +4,7 @@ mod conditions;
 pub(crate) mod scan;
 mod spatial;
 pub(crate) use center::center;
+pub(crate) use conditions::Condition;
 pub(crate) use spatial::Filter as SpatialMatcher;
 pub(crate) use spatial::{NodePosition, NodeRadius};
 
@@ -103,12 +104,32 @@ struct Proximity {
     polyline: Option<Vec<[f64; 2]>>,
     reference: Option<String>,
     meters: f64,
+    #[serde(default, rename = "minMeters")]
+    min_meters: Option<f64>,
+    #[serde(default)]
+    bearing: Option<[f64; 2]>,
 }
 
 impl Proximity {
     fn validate(&self) -> Result<(), String> {
         if !self.meters.is_finite() || self.meters < 0.0 {
             return Err("Radius must be finite and nonnegative.".into());
+        }
+        if let Some(min_meters) = self.min_meters {
+            if !min_meters.is_finite() || min_meters < 0.0 {
+                return Err("Minimum radius must be finite and nonnegative.".into());
+            }
+            if min_meters > self.meters {
+                return Err("Minimum radius cannot exceed maximum radius.".into());
+            }
+        }
+        if let Some([lo, hi]) = self.bearing
+            && (!lo.is_finite()
+                || !hi.is_finite()
+                || !(0.0..=360.0).contains(&lo)
+                || !(0.0..=360.0).contains(&hi))
+        {
+            return Err("Bearing angles must be in degrees between 0 and 360.".into());
         }
         let supplied = [
             self.point.is_some(),
@@ -145,6 +166,8 @@ pub(crate) struct Selection {
     windows: Vec<[f64; 4]>,
     bbox: Option<bool>,
     around: Option<Proximity>,
+    #[serde(default)]
+    arounds: Vec<Proximity>,
     polygon: Option<Vec<[f64; 2]>>,
     pub(crate) area: Option<String>,
     #[serde(rename = "namedArea")]
@@ -160,6 +183,10 @@ impl Selection {
         self.kind.includes(feature)
     }
 
+    fn all_arounds(&self) -> impl Iterator<Item = &Proximity> {
+        self.around.iter().chain(self.arounds.iter())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Some(lookup) = &self.named_area
             && (!matches!(self.kind, Kind::Wr)
@@ -170,13 +197,13 @@ impl Selection {
                 || !self.windows.is_empty()
                 || self.polygon.is_some()
                 || self.area.is_some()
-                || self.around.is_some())
+                || self.all_arounds().next().is_some())
         {
             return Err(
                 "Named-area lookup requires an exact name filter and a way/relation source.".into(),
             );
         }
-        if let Some(around) = &self.around {
+        for around in self.all_arounds() {
             around.validate()?;
         }
         for tag in &self.tags {
@@ -272,14 +299,14 @@ impl Selection {
 
     pub fn is_bounded(&self) -> bool {
         (self.bbox != Some(false) && !self.windows.is_empty())
-            || self.around.is_some()
+            || self.all_arounds().next().is_some()
             || self.area.is_some()
             || self.polygon.is_some()
             || self.named_area.is_some()
     }
 
-    pub fn around_reference(&self) -> Option<&str> {
-        self.around.as_ref().and_then(|a| a.reference.as_deref())
+    pub fn around_references(&self) -> impl Iterator<Item = &str> {
+        self.all_arounds().filter_map(|a| a.reference.as_deref())
     }
 
     pub fn spatial_filters<S: Source>(
@@ -305,22 +332,45 @@ impl Selection {
             .map_err(|e| format!("${name}: {e}"))?;
             filters.push(SpatialMatcher::Area(areas));
         }
-        if let Some(around) = &self.around {
+        for around in self.all_arounds() {
             let proximity = if let Some(point) = around.point {
-                spatial::Around::point(around.meters, geographic_point(point)?)
+                spatial::Around::point(around.meters, around.min_meters, geographic_point(point)?)
+                    .with_bearing(around.bearing)
             } else if let Some(points) = &around.polyline {
-                spatial::Around::polyline(around.meters, points, vertices, check)?
+                spatial::Around::polyline(
+                    around.meters,
+                    around.min_meters,
+                    points,
+                    vertices,
+                    check,
+                )?
+                .with_bearing(around.bearing)
             } else {
                 let name = around
                     .reference
                     .as_deref()
                     .expect("validated around reference");
-                spatial::Around::from_set(around.meters, &stored[name], skipped, vertices, check)
-                    .map_err(|e| format!("${name}: {e}"))?
+                spatial::Around::from_set(
+                    around.meters,
+                    around.min_meters,
+                    &stored[name],
+                    skipped,
+                    vertices,
+                    check,
+                )
+                .map_err(|e| format!("${name}: {e}"))?
+                .with_bearing(around.bearing)
             };
             filters.push(SpatialMatcher::Around(proximity));
         }
         Ok(filters)
+    }
+
+    pub(crate) fn geometry_conditions(&self) -> impl Iterator<Item = Condition> + '_ {
+        self.conditions
+            .iter()
+            .filter(|condition| condition.uses_geometry())
+            .cloned()
     }
 
     pub fn matches<S: Source>(&self, f: Feature<'_, S>, bounds: &[Bounds]) -> regol::Result<bool> {
@@ -347,8 +397,12 @@ impl Selection {
                 return Ok(false);
             }
         }
+        let mut geometry = None;
         for condition in &self.conditions {
-            if !condition.matches(f)? {
+            if condition.uses_geometry() {
+                continue;
+            }
+            if !condition.matches(f, &mut geometry)? {
                 return Ok(false);
             }
         }

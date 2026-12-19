@@ -9,8 +9,12 @@ license = "Apache-2.0"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = "1"
 libfuzzer-sys = "0.4"
+rayon = "1"
 regol = { path = "..", default-features = false }
+regol-overpass = { path = "../overpass" }
+serde_json = "1"
 
 [[bin]]
 name = "read_gol"
@@ -22,6 +26,27 @@ bench = false
 [[bin]]
 name = "query"
 path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "overpass_ql"
+path = "fuzz_targets/overpass_ql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "overpass_plan"
+path = "fuzz_targets/overpass_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spatial_differential"
+path = "fuzz_targets/spatial_differential.rs"
 test = false
 doc = false
 bench = false

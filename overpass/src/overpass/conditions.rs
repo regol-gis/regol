@@ -1,20 +1,41 @@
 //! Element evaluators used by Overpass QL's `(if:...)` filter.
 use regex::Regex;
-use regol::{Feature, TagValue, source::Source};
+use regol::{
+    Feature, Geometry, TagValue,
+    source::Source,
+    units::{area::square_meter, length::meter},
+};
 use serde::Deserialize;
 use std::{borrow::Cow, cmp::Ordering, sync::LazyLock};
 
 const MAX_NODES: usize = 128;
 const MAX_DEPTH: usize = 32;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Metric {
+    Length,
+    Area,
+    Perimeter,
+    BboxDiag,
+    Straightness,
+    TotalTurnDeg,
+    Compactness,
+    Bearing,
+    VertexCount,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Condition {
+pub(crate) enum Condition {
     Value {
         value: String,
     },
     Tag {
         key: String,
+    },
+    Metric {
+        metric: Metric,
     },
     Not {
         arg: Box<Self>,
@@ -32,8 +53,8 @@ pub(super) enum Condition {
     },
 }
 
-#[derive(Deserialize)]
-pub(super) enum Operator {
+#[derive(Clone, Deserialize)]
+pub(crate) enum Operator {
     #[serde(rename = "||")]
     Or,
     #[serde(rename = "&&")]
@@ -52,7 +73,7 @@ pub(super) enum Operator {
     Ge,
 }
 
-pub(super) fn validate(conditions: &[Condition]) -> Result<(), String> {
+pub(crate) fn validate(conditions: &[Condition]) -> Result<(), String> {
     let mut remaining = MAX_NODES;
     for condition in conditions {
         condition.validate(1, &mut remaining)?;
@@ -61,6 +82,22 @@ pub(super) fn validate(conditions: &[Condition]) -> Result<(), String> {
 }
 
 impl Condition {
+    pub(crate) fn validate_one(&self) -> Result<(), String> {
+        let mut remaining = MAX_NODES;
+        self.validate(1, &mut remaining)
+    }
+
+    pub(crate) fn uses_geometry(&self) -> bool {
+        match self {
+            Self::Value { .. } | Self::Tag { .. } => false,
+            Self::Metric { metric } => !matches!(metric, Metric::BboxDiag),
+            Self::Not { arg } | Self::Number { arg } | Self::IsNumber { arg } => {
+                arg.uses_geometry()
+            }
+            Self::Binary { left, right, .. } => left.uses_geometry() || right.uses_geometry(),
+        }
+    }
+
     fn validate(&self, depth: usize, remaining: &mut usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err("Per-feature condition nesting limit reached.".into());
@@ -69,7 +106,7 @@ impl Condition {
             .checked_sub(1)
             .ok_or("Per-feature condition limit reached.")?;
         match self {
-            Self::Value { .. } | Self::Tag { .. } => Ok(()),
+            Self::Value { .. } | Self::Tag { .. } | Self::Metric { .. } => Ok(()),
             Self::Not { arg } | Self::Number { arg } | Self::IsNumber { arg } => {
                 arg.validate(depth + 1, remaining)
             }
@@ -80,11 +117,19 @@ impl Condition {
         }
     }
 
-    pub(super) fn matches<S: Source>(&self, feature: Feature<'_, S>) -> regol::Result<bool> {
-        Ok(truthy(&self.evaluate(feature)?))
+    pub(crate) fn matches<S: Source>(
+        &self,
+        feature: Feature<'_, S>,
+        geometry: &mut Option<Geometry>,
+    ) -> regol::Result<bool> {
+        Ok(truthy(&self.evaluate(feature, geometry)?))
     }
 
-    fn evaluate<'a, S: Source>(&'a self, feature: Feature<'a, S>) -> regol::Result<Cow<'a, str>> {
+    fn evaluate<'a, S: Source>(
+        &'a self,
+        feature: Feature<'a, S>,
+        geometry: &mut Option<Geometry>,
+    ) -> regol::Result<Cow<'a, str>> {
         Ok(match self {
             Self::Value { value } => Cow::Borrowed(value),
             Self::Tag { key } => match feature.tag(key)? {
@@ -92,24 +137,78 @@ impl Condition {
                 Some(value) => Cow::Owned(value.to_string()),
                 None => Cow::Borrowed(""),
             },
-            Self::Not { arg } => boolean(!truthy(&arg.evaluate(feature)?)),
-            Self::Number { arg } => match number(&arg.evaluate(feature)?) {
+            Self::Metric { metric } => evaluate_metric(metric, feature, geometry)?,
+            Self::Not { arg } => boolean(!truthy(&arg.evaluate(feature, geometry)?)),
+            Self::Number { arg } => match number(&arg.evaluate(feature, geometry)?) {
                 Some(Number::Integer(value)) => Cow::Owned(value.to_string()),
                 Some(Number::Float(value)) => Cow::Owned(format_number(value)),
                 None => Cow::Borrowed("NaN"),
             },
-            Self::IsNumber { arg } => boolean(number(&arg.evaluate(feature)?).is_some()),
+            Self::IsNumber { arg } => boolean(number(&arg.evaluate(feature, geometry)?).is_some()),
+            Self::Binary {
+                operator: Operator::And,
+                left,
+                right,
+            } => {
+                if !truthy(&left.evaluate(feature, geometry)?) {
+                    return Ok(boolean(false));
+                }
+                boolean(truthy(&right.evaluate(feature, geometry)?))
+            }
+            Self::Binary {
+                operator: Operator::Or,
+                left,
+                right,
+            } => {
+                if truthy(&left.evaluate(feature, geometry)?) {
+                    return Ok(boolean(true));
+                }
+                boolean(truthy(&right.evaluate(feature, geometry)?))
+            }
             Self::Binary {
                 operator,
                 left,
                 right,
             } => {
-                let left = left.evaluate(feature)?;
-                let right = right.evaluate(feature)?;
+                let left = left.evaluate(feature, geometry)?;
+                let right = right.evaluate(feature, geometry)?;
                 boolean(operator.evaluate(&left, &right))
             }
         })
     }
+}
+
+fn evaluate_metric<S: Source>(
+    metric: &Metric,
+    feature: Feature<'_, S>,
+    geometry: &mut Option<Geometry>,
+) -> regol::Result<Cow<'static, str>> {
+    if matches!(metric, Metric::BboxDiag) {
+        return Ok(Cow::Owned(format_number(
+            feature.bounds()?.diagonal().get::<meter>(),
+        )));
+    }
+    if geometry.is_none() {
+        *geometry = Some(crate::with_geometry_reads(feature, |f| f.geometry())?);
+    }
+    let g = geometry.as_ref().unwrap();
+    Ok(match metric {
+        Metric::BboxDiag => unreachable!(),
+        Metric::Length => Cow::Owned(format_number(g.length().get::<meter>())),
+        Metric::Area => Cow::Owned(format_number(g.area().get::<square_meter>())),
+        Metric::Perimeter => Cow::Owned(format_number(g.perimeter().get::<meter>())),
+        Metric::Straightness => g
+            .straightness()
+            .map_or(Cow::Borrowed("NaN"), |v| Cow::Owned(format_number(v))),
+        Metric::TotalTurnDeg => Cow::Owned(format_number(g.total_turn_degrees())),
+        Metric::Compactness => g
+            .compactness()
+            .map_or(Cow::Borrowed("NaN"), |v| Cow::Owned(format_number(v))),
+        Metric::Bearing => g
+            .bearing()
+            .map_or(Cow::Borrowed("NaN"), |v| Cow::Owned(format_number(v))),
+        Metric::VertexCount => Cow::Owned(g.vertex_count().to_string()),
+    })
 }
 
 impl Operator {

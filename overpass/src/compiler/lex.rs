@@ -10,7 +10,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?x)
         [\x09-\x0D\x20\xA0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+
         | //[^\n]* | /\*(?s:.*?)(?:\*/|$)
-        | \{\{bbox\}\} | -> | == | != | !~ | <= | >= | && | \|\|
+        | \{\{bbox\}\} | -> | \.\. | == | != | !~ | <= | >= | && | \|\|
         | [+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?
         | [A-Za-z_][A-Za-z_0-9]* | (?s:.)
         "#,
@@ -96,10 +96,22 @@ impl<'text> Tokens<'text> {
                     };
                     &tail[..end]
                 }
-                _ => TOKEN
-                    .find_at(text, offset)
-                    .expect("next Overpass token")
-                    .as_str(),
+                _ => {
+                    let matched = TOKEN
+                        .find_at(text, offset)
+                        .expect("next Overpass token")
+                        .as_str();
+                    // Keep `6000..18000` as integer + `..` + integer without breaking `2. < 3`.
+                    if matched.ends_with('.')
+                        && text.as_bytes().get(offset + matched.len()) == Some(&b'.')
+                        && matched.len() > 1
+                        && matched != ".."
+                    {
+                        &matched[..matched.len() - 1]
+                    } else {
+                        matched
+                    }
+                }
             };
             offset += raw.len();
             let start = line;

@@ -15,7 +15,7 @@ fn check(candidate: &Geometry, reference: &Geometry, meters: f64, expected: bool
     .unwrap();
     assert_eq!(oracle.matches_geometry(candidate).unwrap(), expected);
     let index = DistanceIndex::new(refs, threshold, &|| Ok(())).unwrap();
-    assert_eq!(index.matches(candidate).unwrap(), expected);
+    assert_eq!(index.matches(candidate, &|| Ok(())).unwrap(), expected);
 }
 
 #[test]
@@ -82,5 +82,58 @@ fn sparse_points_only_visit_local_references() {
     let index = DistanceIndex::new(stops, Length::new::<meter>(100.0), &|| Ok(())).unwrap();
     let cafe = Geometry::Point(point(0.0, 51.5004));
     assert_eq!(index.nearby(bounds(&cafe).unwrap()).count(), 1);
-    assert!(index.matches(&cafe).unwrap());
+    assert!(index.matches(&cafe, &|| Ok(())).unwrap());
+    assert!(index.matches(&cafe, &|| Err("cancelled".into())).is_err());
+}
+
+#[test]
+fn bearing_cone_does_not_prune_non_point_candidates_far_from_centroid() {
+    // 2 km east-west line centered at (0, 0); reference point is ~50 m east of the east end
+    // (~1050 m from centroid), well outside a 100 m wedge around the centroid.
+    let beach = Geometry::LineString(vec![point(-0.009, 0.0), point(0.009, 0.0)]);
+    let peak = Geometry::Point(point(0.00945, 0.0));
+    let index = DistanceIndex::with_options(
+        vec![peak],
+        Length::new::<meter>(100.0),
+        None,
+        Some([45.0, 135.0]),
+        1,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert!(index.matches(&beach, &|| Ok(())).unwrap());
+}
+
+#[test]
+fn annulus_excludes_exact_min_distance_consistently() {
+    let origin = Geometry::Point(point(0.0, 0.0));
+    let target_pt = Geometry::Point(point(0.001, 0.0));
+    let target_line = Geometry::LineString(vec![point(0.001, 0.0), point(0.002, 0.0)]);
+    let exact_m = origin.distance(&target_pt).unwrap().get::<meter>();
+
+    for reference in [target_pt, target_line] {
+        // Exact d == min_threshold must be excluded (matching (min, max] two-pass difference).
+        let at_min = DistanceIndex::with_options(
+            vec![reference.clone()],
+            Length::new::<meter>(exact_m + 50.0),
+            Some(Length::new::<meter>(exact_m)),
+            None,
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(!at_min.matches(&origin, &|| Ok(())).unwrap());
+
+        // Slightly smaller min_threshold includes the reference.
+        let below_min = DistanceIndex::with_options(
+            vec![reference],
+            Length::new::<meter>(exact_m + 50.0),
+            Some(Length::new::<meter>(exact_m - 1.0)),
+            None,
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(below_min.matches(&origin, &|| Ok(())).unwrap());
+    }
 }

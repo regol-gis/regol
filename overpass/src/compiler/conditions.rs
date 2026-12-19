@@ -26,6 +26,9 @@ pub(super) enum Condition<'text> {
     IsNumber {
         arg: Box<Self>,
     },
+    Metric {
+        metric: &'text str,
+    },
     Binary {
         operator: &'text str,
         left: Box<Self>,
@@ -63,6 +66,17 @@ impl Conditions {
         let tree = self.expression(tokens, 1, 0)?;
         if tokens.peek() != ")" {
             return Err(tokens.error("Expected ')' or a supported operator in (if:...)."));
+        }
+        Ok(tree.value)
+    }
+
+    pub(super) fn parse_standalone<'text>(
+        &mut self,
+        tokens: &mut Tokens<'text>,
+    ) -> Result<Condition<'text>> {
+        let tree = self.expression(tokens, 1, 0)?;
+        if !tokens.peek().is_empty() {
+            return Err(tokens.error("Unexpected trailing input in condition expression."));
         }
         Ok(tree.value)
     }
@@ -132,6 +146,13 @@ impl Conditions {
                     Condition::IsNumber { arg }
                 };
                 self.node(tokens, value, inner.depth + 1)
+            }
+            "length" | "area" | "perimeter" | "bbox_diag" | "straightness" | "total_turn_deg"
+            | "compactness" | "bearing" | "vertex_count" => {
+                tokens.expect(raw)?;
+                tokens.expect("(")?;
+                tokens.expect(")")?;
+                self.node(tokens, Condition::Metric { metric: raw }, 1)
             }
             _ => {
                 let value = if is_quoted(raw) {

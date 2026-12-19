@@ -10,7 +10,7 @@ use crate::{
         SpatialMatcher,
         scan::{CandidateScan, node_area_windows},
     },
-    relationship::{Matcher, predicate},
+    relationship::{Matcher, SpatialOp, SpatialSpec, directional, predicate},
     usable_geometry,
 };
 use candidates::{Candidates, matches};
@@ -18,9 +18,7 @@ use membership::Membership;
 use outputs::{
     ExecutionStats, FeatureStatus, OutputGroup, OutputMode, OutputSink, OutputStatement, SetStats,
 };
-use regol::{
-    Bounds, Feature, FeatureId, Library, Query, SpatialFilter, SpatialPredicate, source::Source,
-};
+use regol::{Bounds, Feature, FeatureId, Library, Point, Query, source::Source};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -83,20 +81,48 @@ impl Set {
     }
     fn feature_inputs(&self) -> impl Iterator<Item = &str> {
         self.set_inputs()
-            .chain(self.filters.iter().filter_map(|f| match f {
-                Filter::Spatial { reference, .. } => Some(reference.as_str()),
-                Filter::Goql { .. } => None,
-            }))
-            .chain(self.overpass.iter().filter_map(|s| s.around_reference()))
+            .chain(
+                self.filters
+                    .iter()
+                    .flat_map(|f| match f {
+                        Filter::Spatial { reference, .. } => [Some(reference.as_str()), None],
+                        Filter::RelativeBearing { anchor, target, .. } => {
+                            [Some(anchor.as_str()), Some(target.as_str())]
+                        }
+                        Filter::Condition { .. } | Filter::Goql { .. } => [None, None],
+                    })
+                    .flatten(),
+            )
+            .chain(
+                self.overpass
+                    .iter()
+                    .flat_map(crate::overpass::Selection::around_references),
+            )
     }
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Filter {
+    RelativeBearing {
+        anchor: String,
+        target: String,
+        bearing: [f64; 2],
+        #[serde(default, rename = "maxDistance")]
+        max_distance: Option<f64>,
+    },
     Spatial {
         predicate: String,
         reference: String,
         meters: Option<f64>,
+        #[serde(default, rename = "minMeters")]
+        min_meters: Option<f64>,
+        #[serde(default)]
+        bearing: Option<[f64; 2]>,
+        #[serde(default, rename = "minCount")]
+        min_count: Option<usize>,
+    },
+    Condition {
+        condition: String,
     },
     Goql {
         selector: String,
@@ -104,13 +130,39 @@ pub(crate) enum Filter {
 }
 
 enum ParsedFilter<'a> {
-    Spatial(SpatialPredicate, &'a str),
+    RelativeBearing {
+        anchor: &'a str,
+        target: &'a str,
+        bearing: [f64; 2],
+        max_distance: Option<f64>,
+    },
+    Spatial(SpatialSpec, &'a str),
+    Condition(crate::overpass::Condition),
     Goql(Query),
 }
 
 struct ParsedSet<'a> {
     source: Option<Query>,
     filters: Vec<ParsedFilter<'a>>,
+}
+
+fn intersect_bounds(a: Bounds, b: Bounds) -> Option<Bounds> {
+    let min_x = a.min.x.max(b.min.x);
+    let min_y = a.min.y.max(b.min.y);
+    let max_x = a.max.x.min(b.max.x);
+    let max_y = a.max.y.min(b.max.y);
+    (min_x <= max_x && min_y <= max_y).then_some(Bounds {
+        min: Point { x: min_x, y: min_y },
+        max: Point { x: max_x, y: max_y },
+    })
+}
+
+fn bounds_area(boxes: &[Bounds]) -> u128 {
+    boxes.iter().fold(0u128, |acc, b| {
+        let width = u128::from(b.min.x.abs_diff(b.max.x)) + 1;
+        let height = u128::from(b.min.y.abs_diff(b.max.y)) + 1;
+        acc.saturating_add(width.saturating_mul(height))
+    })
 }
 
 fn feature_ids<S: Source>(
@@ -207,14 +259,61 @@ impl Plan {
                 .filters
                 .iter()
                 .map(|filter| match filter {
+                    Filter::RelativeBearing {
+                        anchor,
+                        target,
+                        bearing,
+                        max_distance,
+                    } => {
+                        let bearing = directional::validate_bearing(*bearing)?;
+                        if let Some(max_d) = max_distance
+                            && (!max_d.is_finite() || *max_d < 0.0)
+                        {
+                            return Err(
+                                "Enter a finite, nonnegative max distance in metres.".into()
+                            );
+                        }
+                        if anchor == "geometry" || target == "geometry" {
+                            return Err(
+                                "relative_bearing requires named sets of OSM features.".into()
+                            );
+                        }
+                        Ok(ParsedFilter::RelativeBearing {
+                            anchor: anchor.as_str(),
+                            target: target.as_str(),
+                            bearing,
+                            max_distance: *max_distance,
+                        })
+                    }
                     Filter::Spatial {
                         predicate: name,
                         reference,
                         meters,
-                    } => Ok(ParsedFilter::Spatial(
-                        predicate(name, *meters)?,
-                        reference.as_str(),
-                    )),
+                        min_meters,
+                        bearing,
+                        min_count,
+                    } => {
+                        let spec = predicate(name, *meters, *min_meters, *bearing, *min_count)?;
+                        if matches!(spec.op, SpatialOp::WithinBounds { .. })
+                            && reference == "geometry"
+                        {
+                            return Err(
+                                "within_bounds requires a named set of OSM features.".into()
+                            );
+                        }
+                        Ok(ParsedFilter::Spatial(spec, reference.as_str()))
+                    }
+                    Filter::Condition { condition } => {
+                        let compiled = crate::compiler::compile_condition(condition)
+                            .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        let parsed: crate::overpass::Condition =
+                            serde_json::from_value(compiled)
+                                .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        parsed
+                            .validate_one()
+                            .map_err(|e| format!("${}: condition filter: {e}", set.name))?;
+                        Ok(ParsedFilter::Condition(parsed))
+                    }
                     Filter::Goql { selector } => Query::parse(selector)
                         .map(ParsedFilter::Goql)
                         .map_err(|e| format!("${}: GOQL filter: {e}", set.name)),
@@ -229,7 +328,7 @@ impl Plan {
                     return Err("An Overpass selection needs a bounded search extent.".into());
                 }
                 if selection.area.as_deref() == Some("geometry")
-                    || selection.around_reference() == Some("geometry")
+                    || selection.around_references().any(|r| r == "geometry")
                 {
                     return Err("Overpass spatial filters use OSM sets.".into());
                 }
@@ -412,7 +511,7 @@ impl Plan {
             let mut supplemental = None;
             let mut split_node_scan = false;
             if let Some(selection) = selection {
-                let spatial = selection
+                let mut spatial = selection
                     .spatial_filters(
                         &stored,
                         &mapped_areas,
@@ -427,10 +526,25 @@ impl Plan {
                         && spatial
                             .iter()
                             .any(|matcher| matches!(matcher, SpatialMatcher::Area(_)));
-                    if exact_boxes.is_empty()
-                        && let Some(reference) = spatial.first()
-                    {
-                        dynamic_boxes = Some(reference.windows(check)?);
+                    if exact_boxes.is_empty() && !spatial.is_empty() {
+                        // Pick the tightest spatial reference (smallest total projected area,
+                        // breaking ties by window count) to drive the GOL scan.
+                        let mut best_boxes: Option<(usize, u128, Vec<Bounds>)> = None;
+                        for (idx, reference) in spatial.iter().enumerate() {
+                            let boxes = reference.windows(check)?;
+                            let area = bounds_area(&boxes);
+                            if best_boxes.as_ref().is_none_or(|(_, prev_area, prev)| {
+                                (area, boxes.len()) < (*prev_area, prev.len())
+                            }) {
+                                best_boxes = Some((idx, area, boxes));
+                            }
+                        }
+                        if let Some((best_idx, _, boxes)) = best_boxes {
+                            if best_idx != 0 {
+                                spatial.swap(0, best_idx);
+                            }
+                            dynamic_boxes = Some(boxes);
+                        }
                     }
                     if let Some(paths) = selection.path_query() {
                         let scan = if let Some(boxes) = &mut dynamic_boxes
@@ -447,6 +561,7 @@ impl Plan {
                 if empty {
                     filters.push(Matcher::Never);
                 } else {
+                    filters.extend(selection.geometry_conditions().map(Matcher::Condition));
                     filters.extend(spatial.into_iter().map(Matcher::Overpass));
                 }
             }
@@ -461,26 +576,70 @@ impl Plan {
                 .then(|| node_area_windows(scan_windows, check))
                 .transpose()?;
             let local_windows = node_windows.as_deref().unwrap_or(scan_windows);
+            let mut catchment_clip: Option<Bounds> = None;
             for filter in parsed.filters {
-                let (p, reference) = match filter {
-                    ParsedFilter::Spatial(predicate, name) => (predicate, name),
+                let (spec, reference) = match filter {
+                    ParsedFilter::RelativeBearing {
+                        anchor,
+                        target,
+                        bearing,
+                        max_distance,
+                    } => {
+                        let idx = directional::RelativeBearingIndex::from_sets(
+                            &stored[anchor],
+                            &stored[target],
+                            bearing,
+                            max_distance,
+                            &mut bad_refs,
+                            &mut filter_vertices,
+                            check,
+                        )
+                        .map_err(|e| format!("${}: {e}", set.name))?;
+                        filters.push(if idx.is_empty() {
+                            Matcher::Never
+                        } else {
+                            Matcher::RelativeBearing(idx)
+                        });
+                        continue;
+                    }
+                    ParsedFilter::Spatial(spec, name) => (spec, name),
+                    ParsedFilter::Condition(condition) => {
+                        filters.push(Matcher::Condition(condition));
+                        continue;
+                    }
                     ParsedFilter::Goql(query) => {
                         filters.push(Matcher::Goql(query));
                         continue;
                     }
                 };
+                if let SpatialOp::WithinBounds { pad_meters } = spec.op {
+                    match directional::catchment_bounds(&stored[reference], pad_meters, check)
+                        .map_err(|e| format!("${reference}: {e}"))?
+                    {
+                        Some(b) => {
+                            match catchment_clip {
+                                None => catchment_clip = Some(b),
+                                Some(prev) => match intersect_bounds(prev, b) {
+                                    Some(inter) => catchment_clip = Some(inter),
+                                    None => filters.push(Matcher::Never),
+                                },
+                            }
+                            filters.push(Matcher::Bounds(b));
+                        }
+                        None => filters.push(Matcher::Never),
+                    }
+                    continue;
+                }
                 let matcher = if reference == "geometry" {
                     let geometry = attached.as_ref().unwrap();
                     filter_vertices += geometry::vertices(geometry);
                     if filter_vertices > MAX_VERTICES {
                         return Err(format!("${}: reference vertex limit reached.", set.name));
                     }
-                    Matcher::Single(
-                        SpatialFilter::new(p, geometry).map_err(|e| format!("$geometry: {e}"))?,
-                    )
+                    Matcher::from_geometry(spec, geometry).map_err(|e| format!("$geometry: {e}"))?
                 } else {
                     Matcher::from_set(
-                        p,
+                        spec,
                         &stored[reference],
                         &mut bad_refs,
                         |geometry| sink.reference(geometry),
@@ -490,6 +649,16 @@ impl Plan {
                     .map_err(|e| format!("${reference}: {e}"))?
                 };
                 filters.push(matcher);
+            }
+            let clipped_windows: Option<Vec<Bounds>> = catchment_clip.map(|clip| {
+                local_windows
+                    .iter()
+                    .filter_map(|&w| intersect_bounds(w, clip))
+                    .collect()
+            });
+            let local_windows = clipped_windows.as_deref().unwrap_or(local_windows);
+            if catchment_clip.is_some() && local_windows.is_empty() {
+                filters.push(Matcher::Never);
             }
             skipped_refs.extend(bad_refs.iter().copied());
             skipped.extend(&bad_refs);
@@ -744,5 +913,15 @@ mod tests {
         let error = remember_counted_id(&mut ids, (false, way), 2).unwrap_err();
         assert!(error.contains("smaller bounding box"));
         assert_eq!(ids, HashSet::from([(false, relation), (true, relation)]));
+    }
+
+    #[test]
+    fn bounds_area_prefers_small_multi_window_over_world_window() {
+        let small = vec![
+            Bounds::new(0, 0, 1000, 1000).unwrap(),
+            Bounds::new(2000, 2000, 3000, 3000).unwrap(),
+        ];
+        let world = vec![Bounds::WORLD];
+        assert!(bounds_area(&small) < bounds_area(&world));
     }
 }
