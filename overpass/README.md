@@ -22,7 +22,9 @@ fn cafes<S: Source>(library: &Library<S>) -> Result<Vec<String>, String> {
 }
 ```
 
-Each output group carries its name, mode, detail and sort order. Feature groups contain handles borrowed from the open library, so consumers can read just the IDs, tags or geometries they need. An explicit `out count` returns counts by OSM type. Intermediate set and geometry traversal limits apply during evaluation.
+Each output group carries its name, mode, detail, sort order and optional limit. The `explicit_mode` flag distinguishes `out body geom` from `out body`. Feature groups contain handles borrowed from the open library, so consumers can read just the IDs, tags or geometries they need. An explicit `out count` returns counts by OSM type. Intermediate set and geometry traversal limits apply during evaluation.
+
+Use `out ids 5` for the first five IDs in type and ID order or `out center tags qt 5` for the first five results in quadtile order. The limit applies to that output only. Later statements can still use the full set.
 
 Use `execute_stream` with an `OutputSink` to consume results incrementally. The sink can stop after a group or a feature. On native targets, `execute_stream_parallel` can prepare features on a caller-supplied Rayon pool and deliver them in query order.
 

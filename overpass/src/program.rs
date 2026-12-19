@@ -39,6 +39,9 @@ pub(crate) struct Plan {
     pub output: OutputMode,
     #[serde(rename = "outputName")]
     pub output_name: Option<String>,
+    /// Whether `out` named `geom` or `center`; false when a plan omits it.
+    #[serde(default, rename = "outputExplicitMode")]
+    pub output_explicit_mode: bool,
     #[serde(default)]
     pub outputs: Vec<OutputStatement>,
     pub timeout: Option<u64>,
@@ -350,7 +353,8 @@ impl Plan {
             }
         }
         if !self.outputs.is_empty() {
-            if !self.show.is_empty() || self.output != OutputMode::Geom {
+            if !self.show.is_empty() || self.output != OutputMode::Geom || self.output_explicit_mode
+            {
                 return Err("Supply either show() or ordered Overpass outputs.".into());
             }
             let mut previous = 0;
@@ -370,6 +374,8 @@ impl Plan {
             }
         } else if self.show.is_empty() {
             return Err("Finish with show($set).".into());
+        } else if self.output == OutputMode::Count && self.output_explicit_mode {
+            return Err("Use out count without other output modifiers.".into());
         }
         let mut needed = HashSet::new();
         for name in &self.show {
@@ -390,6 +396,8 @@ impl Plan {
             index,
             name: self.output_name.as_deref().unwrap_or(&self.show[index]),
             mode: self.output,
+            explicit_mode: self.output_explicit_mode,
+            limit: None,
             detail: None,
             order: None,
             ordered: false,
