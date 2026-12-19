@@ -188,16 +188,36 @@ mod tests {
 
     #[test]
     fn id_filter_selects_only_listed() {
-        assert!(compile_request("relation(id:2207095);out;", None).is_err());
-        assert!(compile_request("node(id:0)(0,0,1,1);out;", None).is_err());
+        for invalid in [
+            "relation(id:2207095);out;",
+            "node(id:0)(0,0,1,1);out;",
+            "node(id:+1)(0,0,1,1);out;",
+            "node(id:1,)(0,0,1,1);out;",
+            "node(id:1)(id:2)(0,0,1,1);out;",
+            r#"area(id:1)[name="Monaco"];out count;"#,
+        ] {
+            assert!(compile_request(invalid, None).is_err(), "{invalid}");
+        }
         let lib = Library::new(MONACO).unwrap();
-        let plan = json!({
-            "sets": [{"name": "nodes", "source": "*", "overpass": {
-                "kind": "node", "tags": [], "ids": [0, 1]
+        for invalid_ids in [json!([0, 1]), json!([])] {
+            let plan = json!({
+                "sets": [{"name": "nodes", "source": "*", "overpass": {
+                    "kind": "node", "tags": [], "ids": invalid_ids
+                }}],
+                "show": ["nodes"], "output": "count",
+            });
+            assert!(counts(&lib, plan).is_err_and(|error| error.contains("positive")));
+        }
+        let named_area_with_ids = json!({
+            "sets": [{"name": "area", "source": "*", "overpass": {
+                "kind": "wr",
+                "tags": [{"key": "name", "op": "eq", "value": "Monaco"}],
+                "namedArea": {"name": "Monaco"},
+                "ids": [1]
             }}],
-            "show": ["nodes"], "output": "count",
+            "show": ["area"], "output": "count",
         });
-        assert!(counts(&lib, plan).is_err_and(|error| error.contains("positive")));
+        assert!(counts(&lib, named_area_with_ids).is_err_and(|error| error.contains("Named-area")));
         let query = "[bbox:-90,-180,90,180];relation(id:2207095)[route];out body;";
         let request = compile_request(query, None).unwrap();
         let groups = execute_groups(&lib, request, &|| Ok(())).unwrap();

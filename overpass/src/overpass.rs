@@ -189,7 +189,11 @@ impl Selection {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.ids.as_ref().is_some_and(|ids| ids.contains(&0)) {
+        if self
+            .ids
+            .as_ref()
+            .is_some_and(|ids| ids.is_empty() || ids.contains(&0))
+        {
             return Err("Expected a positive unsigned 64-bit id.".into());
         }
         if let Some(lookup) = &self.named_area
@@ -198,6 +202,7 @@ impl Selection {
                     tag.key == "name"
                         && matches!(&tag.test, TagTest::Eq { value } if value == &lookup.name)
                 })
+                || self.ids.is_some()
                 || !self.windows.is_empty()
                 || self.polygon.is_some()
                 || self.area.is_some()

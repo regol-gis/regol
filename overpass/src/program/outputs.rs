@@ -265,6 +265,9 @@ impl OutputStatement {
         features: &'f [Feature<'a, S>],
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Cow<'f, [Feature<'a, S>]>, String> {
+        if self.limit == Some(0) {
+            return Ok(Cow::Borrowed(&[]));
+        }
         match self.order {
             None if self.limit.is_none() => Ok(Cow::Borrowed(features)),
             None | Some(OutputOrder::Asc) => {

@@ -369,13 +369,16 @@ mod tests {
         let mut children = membership("children", "node", "w", "way", Value::Null);
         children["intersect"] = json!(["tagged"]);
         let sets = json!([
-            {"name":"tagged","source":"n[name=First]"},
+            {"name":"tagged","source":"n[name]"},
             {"name":"way","source":"w[name=\"Geometry-only vertex\"]"},
             children
         ]);
         for data in [WAY_LINKS, WAY_IDS] {
             let lib = Library::new(data).unwrap();
-            assert_eq!(ids(&lib, windows.clone(), sets.clone(), "children"), ["N1"]);
+            assert_eq!(
+                ids(&lib, windows.clone(), sets.clone(), "children"),
+                ["N1", "N3"]
+            );
         }
     }
 

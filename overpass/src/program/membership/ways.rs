@@ -140,6 +140,20 @@ fn contains_input<S: Source>(
     Ok(false)
 }
 
+enum PendingNodes<'a, S: Source> {
+    Vertices(Box<WayVertices<'a, S>>),
+    Records(FeatureLinks<'a, S>),
+}
+
+impl<'a, S: Source> PendingNodes<'a, S> {
+    fn next(&mut self) -> regol::Result<Option<Feature<'a, S>>> {
+        match self {
+            Self::Vertices(vertices) => vertices.next(),
+            Self::Records(records) => records.next().transpose(),
+        }
+    }
+}
+
 pub(super) fn nodes<'a, 'q, S: Source>(
     input: &'q [Feature<'a, S>],
     intersects_input: bool,
@@ -150,8 +164,7 @@ where
     'a: 'q,
 {
     let mut input = input.iter().copied();
-    let mut vertices: Option<WayVertices<'a, S>> = None;
-    let mut records: Option<FeatureLinks<'a, S>> = None;
+    let mut pending: Option<PendingNodes<'a, S>> = None;
     let mut seen = HashSet::new();
     let mut done = false;
     std::iter::from_fn(move || {
@@ -161,31 +174,28 @@ where
         let result = sparse_reads(|| {
             loop {
                 spend(&mut remaining, "way node traversal steps", check)?;
-                let node = if let Some(pending) = &mut vertices {
-                    pending.next()?
-                } else if let Some(pending) = &mut records {
-                    pending.next().transpose()?
-                } else {
-                    None
-                };
-                if let Some(node) = node {
-                    if remember(&mut seen, node.id()) {
-                        return Ok(Some(node));
+                if let Some(current) = &mut pending {
+                    if let Some(node) = current.next()? {
+                        if remember(&mut seen, node.id()) {
+                            return Ok(Some(node));
+                        }
+                        continue;
                     }
-                    continue;
+                    pending = None;
                 }
-                vertices = None;
-                records = None;
                 let Some(owner) = input.next() else {
                     return Ok(None);
                 };
                 if owner.kind() == FeatureType::Way {
-                    if intersects_input {
+                    pending = Some(if intersects_input {
                         // Input sets hold only nodes with records, so skip vertices without one.
-                        records = Some(owner.feature_nodes()?);
+                        PendingNodes::Records(owner.feature_nodes()?)
                     } else {
-                        vertices = Some(WayVertices::new(owner, "Node membership (w)")?);
-                    }
+                        PendingNodes::Vertices(Box::new(WayVertices::new(
+                            owner,
+                            "Node membership (w)",
+                        )?))
+                    });
                 }
             }
         })

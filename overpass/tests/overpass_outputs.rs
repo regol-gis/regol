@@ -125,6 +125,11 @@ fn compiled_outputs_keep_modifiers_and_limit_in_output_order() {
     let quadtile = run("ids qt 3");
     assert_eq!(quadtile.detail, Some(OutputDetail::Ids));
     assert_eq!(ids(&quadtile), ["N12", "N10", "N14"]);
+    for modifiers in ["0", "qt 0"] {
+        let zero = run(modifiers);
+        assert_eq!(zero.limit, Some(0));
+        assert!(ids(&zero).is_empty());
+    }
 
     let center = run("center tags");
     assert_eq!(center.detail, Some(OutputDetail::Tags));
