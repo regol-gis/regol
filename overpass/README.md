@@ -30,6 +30,8 @@ Pass west/south/east/north windows to `compile_request` when the query contains 
 
 Regol Live uses this compiler and executor for its **Overpass QL** mode. Select it in the hosted map and run `node[amenity=cafe]({{bbox}}); out count;` to count café nodes in the current view. The CLI runs the same query with `regol overpass`. [Open Regol Live](https://live.regol.org/) · [Command-line examples](https://github.com/regol-gis/regol/tree/main/cli#overpass-ql)
 
+Use `(id:…)` to narrow a bounded selection to one or more OSM IDs. For example, `relation(id:2207095)[route]({{bbox}}); out body;` looks for a particular route in the current view. An ID list alone does not bound a query.
+
 Structured plan clients can add `{"selector":"*[name]"}` to a set’s `filters` to test a GOQL selector on each incoming feature. These filters run in pipeline order and can refine a stored set without a second index scan. All selectors are parsed before execution, including unused declarations.
 
 Set `"setStats":true` on a request to collect `ExecutionStats::sets` for the steps actually executed. Each entry identifies the original set index, candidate iterator reads, matches kept for output or reuse, and handles retained for later steps. Overlapping output-only matches already emitted by an earlier set can be skipped. A sink that stops early receives counts for the work performed so far.
