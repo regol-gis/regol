@@ -108,7 +108,7 @@ def main():
         # Only complete, smoke-tested assets are installed in the upload directory.
         archive = staging / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            for path in (binaries / "regol", ROOT / "LICENSE", notes):
+            for path in (binaries / "regol", ROOT / "LICENSE", ROOT / "CONTRIBUTORS", notes):
                 filename = "RELEASE.md" if path == notes else path.name
                 tar.add(path, arcname=f"{name}/{filename}")
             add_dependency_notices(tar, name, workspace)

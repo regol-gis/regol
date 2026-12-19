@@ -297,4 +297,4 @@ cargo run --locked --release --no-default-features --features gob --example impo
 - **Validation & releasing:** [docs/VALIDATION.md](docs/VALIDATION.md) · [docs/RELEASING.md](docs/RELEASING.md) — test reproduction, packaging, and release workflow.
 
 regol and its original synthetic fixtures are licensed under Apache-2.0.
-[License](LICENSE) · [Implementation and fixture provenance](docs/PROVENANCE.md)
+[License](LICENSE) · [Contributors](CONTRIBUTORS) · [Contributing & DCO](CONTRIBUTING.md) · [Implementation and fixture provenance](docs/PROVENANCE.md)

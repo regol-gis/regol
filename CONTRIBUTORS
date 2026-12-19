@@ -1,0 +1,11 @@
+This file lists the known copyright holders of regol, as far as can be
+practically determined. Because release archives and crate packages are often
+distributed separately from git history and individual source files do not carry
+copyright headers, ownership is tracked here.
+
+If you contribute to this project, you must add yourself to this file to
+confirm that your contributions are licensed under the terms in the LICENSE
+file, and sign off your commits under the Developer Certificate of Origin 1.1
+(https://developercertificate.org/ and the DCO file).
+
+bearbin (Alexander Harkness)

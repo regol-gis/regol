@@ -38,7 +38,7 @@ description = "Independent GeoDesk GOL 2.0 reader and OSM PBF builder"
 include = [
     "/src/**", "/examples/**", "/tests/*.rs", "/tests/fixtures/**",
     "/docs/COMPATIBILITY.md", "/docs/FORMAT.md", "/docs/PROVENANCE.md", "/docs/VALIDATION.md",
-    "/LICENSE",
+    "/LICENSE", "/CONTRIBUTORS",
 ]
 
 [package.metadata.docs.rs]

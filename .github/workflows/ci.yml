@@ -9,6 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  dco:
+    name: Check DCO and contributors
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit sign-offs and CONTRIBUTORS entries
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/check_dco.py --base "$BASE_SHA" --head "$HEAD_SHA"
+
   check:
     name: Check workspace
     runs-on: ubuntu-latest
@@ -58,6 +74,7 @@ jobs:
       - name: Check fixtures, documentation and project tools
         run: |
           cargo fetch --locked
+          python3 tools/check_dco.py
           python3 tools/check_licenses.py
           python3 tools/check_fixtures.py
           python3 tools/release.py --check
